@@ -20,12 +20,36 @@ sine tests (+6.00 dB measured for a +6 dB 1 kHz peaking filter).
   app picks up the session by itself; nothing to copy, no codes. The
   session is stored in the Windows credential manager. Manual cookie paste
   and OAuth live behind "Advanced options".
+- **Home feed** — the shelves YouTube Music would show you, signed in or
+  not: quick picks, albums, artists, videos, each with artwork and "More".
+  A row of mood chips (Relax, Energize, Workout, Focus…) narrows it;
+  pressing the chip again clears it. More shelves load as you scroll.
+- **Explore** — New releases, Charts, Moods and genres and Podcasts, the
+  week's new albums and singles, and the top songs with rank and trend; a
+  click on a ranked song plays the chart from there.
 - **Your library** — all your playlists in the sidebar (scrollable) and a
-  Library stage for saved playlists and liked music.
+  Library stage for saved playlists.
+- **Liked music** — pinned in the sidebar. It loads a page at a time (100
+  tracks); "Load more", scrolling near the end, or playback getting close
+  to it fetches the next. `Songs` shows the songs only; `All likes` shows
+  every liked video.
+- **Like sync** — the heart in the player bar, the heart on a row, or `L`
+  saves the like to your YouTube account. It shows at once; the liked list
+  on screen grows at the top, and if that list is the queue, so does the
+  queue.
+- **Picks up where you left** — reopening the app brings back the last
+  track, its queue, shuffle, repeat and volume, paused where it stopped.
+  Settings can make it start playing by itself.
+- **Resilient playback** — a track that will not load is skipped with a
+  short notice, and its row is dimmed.
 - **8-band equalizer** — vertical faders, dB scale, 0 dB reference line,
   Rock/Classical builtins, save/rename/delete your own presets.
 - **FFT visualizer** — real-time spectrum ring driven by the decode tap.
-- **Lyrics** — synced-lyric view in the right panel, next to the queue.
+- **Synced lyrics** — the Lyrics tab follows the song: the line being sung
+  stands out and stays centred; scroll away to read ahead and it waits,
+  with a "Sync" pill to return; click a line to jump to it. `−0.5s` /
+  `+0.5s` move the timing for a track whose words come a little early or
+  late. Without timing, the words are plain text.
 - **Themes** — ember, nebula, and volt, cycled from the top bar.
 - **Keyboard-first** — full shortcut set, `?` shows the in-app help.
 
@@ -61,12 +85,12 @@ Then run `target\release\bzvibs.exe` from a folder that contains
 | Crate | Role |
 | --- | --- |
 | `crates/rustytube` | the `bzvibs` binary: window/DPI bootstrap and app wiring |
-| `crates/rt-ui` | iced UI: sidebar, stages, EQ fader canvas, visualizer, shortcuts |
-| `crates/rt-api` | InnerTube client for YouTube Music: `ytmapi-rs` wrapper, browser/OAuth sign-in, keychain persistence |
+| `crates/rt-ui` | iced UI: sidebar, stages, Home and Explore feeds, EQ fader canvas, visualizer, lyric pane, shortcuts |
+| `crates/rt-api` | InnerTube client for YouTube Music: `ytmapi-rs` wrapper, browser/OAuth sign-in, keychain persistence, the Home and Explore pages, timed lyrics, paged liked and playlist lists, like sync |
 | `crates/rt-audio` | decode, the 8-band DSP engine, output stage, visualizer tap |
-| `crates/rt-player` | player controller gluing search results to the audio pipeline |
+| `crates/rt-player` | player controller gluing search results to the audio pipeline; owns the queue, session restore, and skipping tracks that will not load |
 | `crates/rt-stream` | stream resolution and guarded fetching for itag-140 audio |
-| `crates/rt-config` | EQ presets and appearance preferences, persisted under the config dir |
+| `crates/rt-config` | EQ presets, appearance preferences, the playback session, the liked-state cache and the lyrics cache, persisted under the config dir |
 
 Every PR's design and measured verification is documented in
 [PLAN.md](PLAN.md).
@@ -76,7 +100,10 @@ Every PR's design and measured verification is documented in
 Every outbound request goes through one shared URL guard: `https` only,
 and the host is resolved and checked before connecting — localhost,
 loopback, private, and reserved addresses are refused. Stream URLs are
-fetched from `youtube.com` / `googlevideo.com` hosts only.
+fetched from `youtube.com` / `googlevideo.com` hosts only; artwork from
+YouTube's image hosts (`ytimg.com`, `ggpht.com`, `googleusercontent.com`,
+`gstatic.com`); timed lyrics from `lrclib.net`. Each is allowed by exact
+host suffix — a look-alike domain is refused.
 
 ## Known limits
 
@@ -84,6 +111,26 @@ fetched from `youtube.com` / `googlevideo.com` hosts only.
 - Video mode is not included; audio-only (AAC m4a, itag 140).
 - The first track after launch pays the full resolve cost (several network
   round-trips); queue-advanced tracks are prefetched.
+- `Songs` goes by YouTube's own classification: music uploaded as a plain
+  video is listed under `All likes`, not `Songs`. YouTube's separate "Liked
+  videos" list is not served to this client; `All likes` is YouTube Music's
+  liked-music playlist.
+- Liking needs a signed-in account.
+- A restored track is fetched again on launch, so a few seconds pass before
+  it can resume.
+- YouTube serves lyrics as plain text only, so the timing comes from
+  [LRCLIB](https://lrclib.net), a community library: a song it has no timed
+  entry for shows as plain text, and a poorly timed entry runs early or
+  late — the `−0.5s` / `+0.5s` buttons correct a constant offset and are
+  remembered per track.
+- The Home and Explore pages come from an unofficial interface: their
+  layout is pinned by tests against captured responses, so a change on
+  YouTube's side shows up as empty shelves rather than a crash. The feed
+  is personal only while signed in.
+- Charts are whatever YouTube serves for where the request comes from;
+  there is no region selector.
+- Explore is kept for 30 minutes and artwork for the session, both in
+  memory; neither is cached on disk.
 
 ## Contributors
 

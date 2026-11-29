@@ -2,7 +2,7 @@
 //! repeat, next/prev. No I/O, fully testable.
 
 use rt_api::Track;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +97,141 @@ impl TrackQueue {
         }
     }
 
+    /// The turns after the current one, in play order. Under repeat-one the
+    /// current track is all there is to look forward to.
+    pub fn upcoming(&self) -> impl Iterator<Item = &Track> {
+        let after = if self.repeat == RepeatMode::One {
+            &self.order[self.order.len()..]
+        } else {
+            &self.order[self.cursor + 1..]
+        };
+        after.iter().map(|&i| &self.tracks[i])
+    }
+
+    /// The tracks in list order.
+    pub fn tracks(&self) -> &[Track] {
+        &self.tracks
+    }
+
+    /// The play order as indices into [`Self::tracks`].
+    pub fn order(&self) -> &[usize] {
+        &self.order
+    }
+
+    /// Rebuild a queue exactly as a saved session left it. Anything the
+    /// session file got wrong — an index out of range, a repeated or missing
+    /// entry — is repaired rather than trusted: a hand-edited file must not
+    /// panic the engine.
+    pub fn restore(
+        tracks: Vec<Track>,
+        order: Vec<usize>,
+        cursor: usize,
+        shuffle: bool,
+        repeat: RepeatMode,
+    ) -> Self {
+        let mut seen = vec![false; tracks.len()];
+        let mut order: Vec<usize> = order
+            .into_iter()
+            .filter(|&i| i < seen.len() && !std::mem::replace(&mut seen[i], true))
+            .collect();
+        order.extend((0..seen.len()).filter(|&i| !seen[i]));
+        let cursor = cursor.min(order.len().saturating_sub(1));
+        TrackQueue {
+            tracks,
+            order,
+            cursor,
+            repeat,
+            shuffle,
+        }
+    }
+
+    /// Swap in an edited copy of the track list — a page appended, a like
+    /// toggled — while the current track keeps playing. The play order
+    /// follows the edit: survivors keep their turn and tracks new to the
+    /// list join after them. A current track that left the list stays in the
+    /// queue until it ends, so an edit never cuts playback short.
+    pub fn retarget(&mut self, tracks: Vec<Track>) {
+        let Some(current) = self.current().cloned() else {
+            self.tracks = tracks;
+            self.order = (0..self.tracks.len()).collect();
+            self.cursor = 0;
+            return;
+        };
+        let mut tracks = tracks;
+        // How many of each id the new list still holds from here on.
+        let mut ahead: HashMap<&str, usize> = HashMap::new();
+        for t in &tracks {
+            *ahead.entry(t.video_id.as_str()).or_default() += 1;
+        }
+        // Where each old list index went, if it survived, and which new
+        // indices have no old position of their own.
+        let mut at = vec![None; self.tracks.len()];
+        let mut fresh = vec![false; tracks.len()];
+        let (mut i, mut j) = (0, 0);
+        while i < self.tracks.len() && j < tracks.len() {
+            let id = tracks[j].video_id.as_str();
+            if self.tracks[i].video_id == id {
+                at[i] = Some(j);
+                i += 1;
+            } else if ahead
+                .get(self.tracks[i].video_id.as_str())
+                .copied()
+                .unwrap_or(0)
+                > 0
+            {
+                // A new track stands before an old one that is still ahead.
+                fresh[j] = true;
+            } else {
+                // The old track left the list.
+                i += 1;
+                continue;
+            }
+            let left = ahead.get_mut(id).expect("counted above");
+            *left -= 1;
+            j += 1;
+        }
+        fresh[j..].fill(true);
+
+        // A current track that left the list is appended and keeps its turn.
+        let kept = at[self.order[self.cursor]].is_none();
+        let appended = tracks.len();
+        if kept {
+            tracks.push(current.clone());
+        }
+
+        let mut order = Vec::with_capacity(tracks.len());
+        let mut follower = None;
+        for (pos, &old) in self.order.iter().enumerate() {
+            match at[old] {
+                Some(j) => order.push(j),
+                // Only the current track can have kept no position.
+                None if pos == self.cursor => {
+                    order.push(appended);
+                    follower = self.order.get(pos + 1).and_then(|&next| at[next]);
+                }
+                None => {}
+            }
+        }
+        order.extend((0..appended).filter(|&k| fresh[k]));
+        if !self.shuffle {
+            // Linear play follows the list itself, except for that one
+            // kept track, which stays in front of whatever followed it.
+            order.sort_unstable();
+            if kept {
+                order.pop();
+                let at_follower = follower.and_then(|f| order.iter().position(|&k| k == f));
+                order.insert(at_follower.unwrap_or(order.len()), appended);
+            }
+        }
+
+        self.cursor = order
+            .iter()
+            .position(|&k| tracks[k].video_id == current.video_id)
+            .unwrap_or(self.cursor.min(order.len().saturating_sub(1)));
+        self.tracks = tracks;
+        self.order = order;
+    }
+
     /// Jump to an absolute position in the current play order (a click on
     /// row `i` of the visible list).
     pub fn jump(&mut self, list_index: usize) -> Option<&Track> {
@@ -180,6 +315,7 @@ mod tests {
             artist: "a".into(),
             album: None,
             duration: "3:00".into(),
+            kind: rt_api::TrackKind::Song,
         }
     }
 
@@ -254,5 +390,108 @@ mod tests {
         assert_eq!(q.up_next().unwrap().video_id, "v1");
         q.repeat = RepeatMode::One;
         assert_eq!(q.up_next().unwrap().video_id, "v0");
+    }
+
+    fn retargeted(q: &mut TrackQueue, ids: &[&str]) {
+        q.retarget(ids.iter().map(|id| track(id)).collect());
+    }
+
+    #[test]
+    fn retarget_appends_new_tracks_after_the_turns_already_queued() {
+        let mut q = queue(3);
+        q.advance();
+        retargeted(&mut q, &["v0", "v1", "v2", "v3", "v4"]);
+        assert_eq!(q.len(), 5);
+        assert_eq!(q.current().unwrap().video_id, "v1");
+        assert_eq!(q.up_next().unwrap().video_id, "v2");
+        assert_eq!(ids(&q), vec!["v0", "v1", "v2", "v3", "v4"]);
+    }
+
+    #[test]
+    fn retarget_keeps_the_current_turn_when_earlier_rows_leave() {
+        let mut q = queue(4);
+        q.advance();
+        q.advance(); // now at v2
+        retargeted(&mut q, &["v1", "v2", "v3"]);
+        assert_eq!(q.current().unwrap().video_id, "v2");
+        assert_eq!(q.up_next().unwrap().video_id, "v3");
+        assert_eq!(q.advance(), AdvanceOutcome::Play(2));
+    }
+
+    #[test]
+    fn retarget_keeps_a_removed_current_playing_in_front_of_its_follower() {
+        let mut q = queue(4);
+        q.advance(); // now at v1
+        retargeted(&mut q, &["v0", "v2", "v3"]);
+        // v1 left the list but still plays, and v2 still follows it.
+        assert_eq!(q.current().unwrap().video_id, "v1");
+        assert_eq!(q.tracks().len(), 4);
+        assert_eq!(ids(&q), vec!["v0", "v1", "v2", "v3"]);
+        assert_eq!(q.up_next().unwrap().video_id, "v2");
+    }
+
+    #[test]
+    fn retarget_under_shuffle_keeps_the_shuffled_turns_and_adds_new_ones_last() {
+        let mut q = queue(4);
+        q.order = vec![2, 0, 1, 3];
+        q.cursor = 1; // at v0, then v1
+        q.shuffle = true;
+        retargeted(&mut q, &["v0", "v1", "v3", "v9"]);
+        assert_eq!(ids(&q), vec!["v0", "v1", "v3", "v9"]);
+        assert_eq!(q.current().unwrap().video_id, "v0");
+        assert_eq!(q.up_next().unwrap().video_id, "v1");
+    }
+
+    #[test]
+    fn upcoming_follows_the_play_order_and_stops_under_repeat_one() {
+        let mut q = queue(4);
+        q.order = vec![2, 0, 3, 1];
+        q.advance(); // at v0, then v3, then v1
+        let after: Vec<String> = q.upcoming().map(|t| t.video_id.clone()).collect();
+        assert_eq!(after, vec!["v3", "v1"]);
+        // On the last turn there is nothing ahead.
+        q.advance();
+        q.advance();
+        assert_eq!(q.upcoming().count(), 0);
+        q.cursor = 1;
+        q.repeat = RepeatMode::One;
+        assert_eq!(q.upcoming().count(), 0);
+    }
+
+    #[test]
+    fn retarget_of_a_queue_with_an_empty_list_keeps_the_current_track() {
+        let mut q = queue(2);
+        retargeted(&mut q, &[]);
+        assert_eq!(q.current().unwrap().video_id, "v0");
+        assert_eq!(q.up_next(), None);
+    }
+
+    #[test]
+    fn restore_replays_the_saved_queue_exactly() {
+        let tracks = (0..4).map(|i| track(&format!("v{i}"))).collect();
+        let q = TrackQueue::restore(tracks, vec![2, 0, 3, 1], 1, true, RepeatMode::All);
+        assert_eq!(ids(&q), vec!["v2", "v0", "v3", "v1"]);
+        assert_eq!(q.current().unwrap().video_id, "v0");
+        assert_eq!(q.up_next().unwrap().video_id, "v3");
+        assert!(q.shuffle);
+        assert_eq!(q.repeat, RepeatMode::All);
+    }
+
+    #[test]
+    fn restore_repairs_a_damaged_session_instead_of_trusting_it() {
+        let tracks = (0..3).map(|i| track(&format!("v{i}"))).collect();
+        // 7 is out of range, 1 repeats, 0 is missing: every track still has
+        // exactly one turn.
+        let q = TrackQueue::restore(tracks, vec![2, 7, 1, 1], 99, false, RepeatMode::Off);
+        assert_eq!(ids(&q), vec!["v2", "v1", "v0"]);
+        // A cursor past the end lands on the last turn.
+        assert_eq!(q.current().unwrap().video_id, "v0");
+    }
+
+    #[test]
+    fn restore_of_an_empty_session_is_an_empty_queue() {
+        let q = TrackQueue::restore(Vec::new(), Vec::new(), 4, false, RepeatMode::Off);
+        assert!(q.is_empty());
+        assert_eq!(q.current(), None);
     }
 }

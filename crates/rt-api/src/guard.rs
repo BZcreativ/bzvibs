@@ -1,8 +1,9 @@
 //! Shared outbound-URL guard (operator directive): https only, port 443,
-//! host allowlisted to YouTube's CDN families, and every address the host
-//! resolves to must be public. Loopback, private, link-local, CGNAT,
-//! reserved, and documentation ranges are all rejected. Callers fetch the
-//! returned [`Url`] with redirects disabled, so the guard covers every hop.
+//! host allowlisted to Google's content families and LRCLIB, and every
+//! address the host resolves to must be public. Loopback, private,
+//! link-local, CGNAT, reserved, and documentation ranges are all rejected.
+//! Callers fetch the returned [`Url`] with redirects disabled, so the guard
+//! covers every hop.
 
 use std::io;
 use std::net::{IpAddr, ToSocketAddrs};
@@ -26,7 +27,17 @@ pub enum GuardError {
     Resolve(#[from] io::Error),
 }
 
-const ALLOWED_SUFFIXES: [&str; 4] = ["googlevideo.com", "youtube.com", "ytimg.com", "ggpht.com"];
+/// Google's content families (video and artist artwork, charts artwork,
+/// static art) and LRCLIB (timed lyrics). Nothing else is fetched from.
+const ALLOWED_SUFFIXES: [&str; 7] = [
+    "googlevideo.com",
+    "youtube.com",
+    "ytimg.com",
+    "ggpht.com",
+    "googleusercontent.com",
+    "gstatic.com",
+    "lrclib.net",
+];
 
 /// Guard a URL using the system resolver. Blocking; call from async code via
 /// `spawn_blocking`.
@@ -182,5 +193,30 @@ mod tests {
         }
         // Exact domain match (no subdomain) is allowed for youtube.com.
         guard_with("https://youtube.com/x", public).unwrap();
+        // Artwork and lyrics families.
+        for raw in [
+            "https://lh3.googleusercontent.com/abc=s192",
+            "https://yt3.googleusercontent.com/abc=w120-h120-l90-rj",
+            "https://www.gstatic.com/music/preview/abc_226x226.png",
+            "https://music.youtube.com/image/mixart",
+            "https://lrclib.net/api/search?artist_name=a",
+        ] {
+            guard_with(raw, public).expect(raw);
+        }
+    }
+
+    #[test]
+    fn the_allowlist_matches_whole_domain_boundaries_only() {
+        // A family name inside another host, or as a suffix of a longer
+        // name, is not that family.
+        for raw in [
+            "https://notgoogleusercontent.com/x",
+            "https://gstatic.com.evil.example/x",
+            "https://lrclib.net.evil.example/api/get",
+            "https://ytimg.com.evil.example/vi/a/b.jpg",
+        ] {
+            let err = guard_with(raw, public).unwrap_err();
+            assert!(matches!(err, GuardError::Host(_)), "{raw}: {err}");
+        }
     }
 }

@@ -29,10 +29,16 @@ pub enum OutputError {
 #[derive(Debug)]
 struct Shared {
     paused: AtomicBool,
-    /// Discard everything currently buffered. Set from any thread; the
-    /// callback honors it before anything else so a paused ring can still
-    /// be drained.
-    flush: AtomicBool,
+    /// Flush requests from the producer side, counted. The callback carries
+    /// out each number once: it discards everything buffered, and works
+    /// while paused.
+    flush_requested: AtomicU64,
+    /// The last request the callback has carried out to the end. A request
+    /// and its completion are two numbers on purpose: with a single flag
+    /// cleared when the callback *starts* draining, the feeder could see
+    /// "done" and write into a ring still being emptied, losing seconds of
+    /// the track it was starting (measured: 4.8 s on a resumed session).
+    flush_done: AtomicU64,
     /// 0..=1000, applied in the callback before the EQ. Full volume by
     /// default: a derived Default would be 0 and silently mute playback.
     volume_milli: AtomicU32,
@@ -43,10 +49,37 @@ impl Default for Shared {
     fn default() -> Self {
         Shared {
             paused: AtomicBool::new(false),
-            flush: AtomicBool::new(false),
+            flush_requested: AtomicU64::new(0),
+            flush_done: AtomicU64::new(0),
             volume_milli: AtomicU32::new(1000),
             underruns: AtomicU64::new(0),
         }
+    }
+}
+
+impl Shared {
+    /// Ask the callback to discard everything currently buffered. Takes
+    /// effect on the next callback, including while paused.
+    fn request_flush(&self) {
+        self.flush_requested.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// True while a requested flush has not been carried out to the end.
+    /// The ring is not safe to write until this clears.
+    fn flush_pending(&self) -> bool {
+        self.flush_requested.load(Ordering::Relaxed) != self.flush_done.load(Ordering::Relaxed)
+    }
+
+    /// The number of the flush the callback should carry out now, given the
+    /// last one it carried out.
+    fn flush_to_do(&self, carried_out: u64) -> Option<u64> {
+        let requested = self.flush_requested.load(Ordering::Relaxed);
+        (requested != carried_out).then_some(requested)
+    }
+
+    /// The callback drained the ring for `request`.
+    fn flush_carried_out(&self, request: u64) {
+        self.flush_done.store(request, Ordering::Relaxed);
     }
 }
 
@@ -126,6 +159,8 @@ impl Player {
         let eq_handle = eq.handle();
         let mut tap = tap_producer;
         let tap_channels = channels as usize;
+        // The last flush this callback carried out to the end.
+        let mut flushed = 0u64;
 
         let stream = device.build_output_stream(
             stream_config,
@@ -133,15 +168,22 @@ impl Player {
                 let paused = shared_cb.paused.load(Ordering::Relaxed);
                 let volume =
                     shared_cb.volume_milli.load(Ordering::Relaxed).min(1000) as f32 / 1000.0;
+                let flush = shared_cb.flush_to_do(flushed);
                 fill(
                     data,
                     &mut consumer,
                     &mut eq,
                     paused,
-                    shared_cb.flush.swap(false, Ordering::Relaxed),
+                    flush.is_some(),
                     volume,
                     &shared_cb.underruns,
                 );
+                // Only now, with the ring drained to its end, is it safe to
+                // write into again.
+                if let Some(request) = flush {
+                    flushed = request;
+                    shared_cb.flush_carried_out(request);
+                }
                 // Post-EQ mono mixdown into the tap ring; drops on overflow
                 // are fine for analysis. No locks, no allocation.
                 if !paused {
@@ -187,13 +229,13 @@ impl Player {
     /// Ask the callback to discard everything currently buffered. Takes
     /// effect on the next callback, including while paused.
     pub fn request_flush(&self) {
-        self.shared.flush.store(true, Ordering::Relaxed);
+        self.shared.request_flush();
     }
 
-    /// True while a requested flush has not been consumed by the callback
-    /// yet. Producers wait for this to clear before pushing new samples.
+    /// True while a requested flush has not been carried out to the end.
+    /// The ring is not safe to write until this clears.
     pub fn flush_pending(&self) -> bool {
-        self.shared.flush.load(Ordering::Relaxed)
+        self.shared.flush_pending()
     }
 
     pub fn spec(&self) -> DeviceSpec {
@@ -373,6 +415,38 @@ mod tests {
         let mut out = [0.0f32; 2];
         fill(&mut out, &mut cons, &mut eq, false, false, 1.0, &underruns);
         assert_eq!(out, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_flush_is_only_finished_once_the_callback_has_drained_the_ring() {
+        // Regression: "done" used to mean the callback had *started*
+        // draining. The feeder then wrote into a ring still being emptied.
+        let shared = Shared::default();
+        assert!(!shared.flush_pending());
+        shared.request_flush();
+        assert!(shared.flush_pending());
+        let request = shared
+            .flush_to_do(0)
+            .expect("the callback sees the request");
+        // …the callback is draining here…
+        assert!(shared.flush_pending(), "still pending mid-drain");
+        shared.flush_carried_out(request);
+        assert!(!shared.flush_pending());
+        assert_eq!(shared.flush_to_do(request), None);
+    }
+
+    #[test]
+    fn a_flush_requested_mid_drain_is_not_lost() {
+        let shared = Shared::default();
+        shared.request_flush();
+        let first = shared.flush_to_do(0).expect("seen");
+        // A second request arrives while the first is being carried out.
+        shared.request_flush();
+        shared.flush_carried_out(first);
+        assert!(shared.flush_pending());
+        assert_eq!(shared.flush_to_do(first), Some(2));
+        shared.flush_carried_out(2);
+        assert!(!shared.flush_pending());
     }
 
     #[test]

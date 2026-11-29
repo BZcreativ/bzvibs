@@ -93,6 +93,10 @@ impl std::fmt::Display for TextSize {
 pub struct UiPrefs {
     pub font: FontChoice,
     pub text_size: TextSize,
+    /// Start playing the restored session by itself. Off by default: the
+    /// player bar comes back loaded and paused, ready for one click.
+    #[serde(default)]
+    pub auto_resume: bool,
 }
 
 impl Default for UiPrefs {
@@ -100,6 +104,7 @@ impl Default for UiPrefs {
         UiPrefs {
             font: FontChoice::Inter,
             text_size: TextSize::Medium,
+            auto_resume: false,
         }
     }
 }
@@ -193,9 +198,23 @@ mod tests {
             let p = UiPrefs {
                 font: FontChoice::System,
                 text_size: TextSize::ExtraLarge,
+                auto_resume: true,
             };
             store_to(&file, &p).unwrap();
             assert_eq!(load_from(&file), p);
+        });
+    }
+
+    #[test]
+    fn prefs_saved_before_auto_resume_existed_still_load() {
+        // The operator's ui-prefs.json on disk predates the setting; it has
+        // exactly these two fields.
+        with_temp_dir(|dir| {
+            let file = dir.join("ui-prefs.json");
+            std::fs::write(&file, r#"{"font":"inter","text_size":"medium"}"#).unwrap();
+            let loaded = load_from(&file);
+            assert_eq!(loaded.font, FontChoice::Inter);
+            assert!(!loaded.auto_resume);
         });
     }
 

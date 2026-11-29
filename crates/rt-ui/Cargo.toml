@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-iced = { version = "0.14", features = ["canvas", "tiny-skia", "tokio"] }
+iced = { version = "0.14", features = ["canvas", "image", "tiny-skia", "tokio"] }
+image = "0.25"
 rt-api.workspace = true
 rt-audio = { version = "0.1.0", path = "../rt-audio" }
 rt-config.workspace = true

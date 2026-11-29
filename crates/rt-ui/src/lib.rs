@@ -1,21 +1,98 @@
 //! The application shell: navigation, panels, playback bar, and the wiring
 //! to search and playback (PR-7).
 
+pub mod artwork;
+pub mod checkpoint;
 pub mod eq_faders;
+pub mod feed_model;
+pub mod feed_view;
 pub mod fonts;
+pub mod likes;
+pub mod list;
+pub mod lyrics_sync;
+pub mod lyrics_view;
 pub mod shortcuts;
 pub mod state;
 pub mod theme;
 pub mod view;
 pub mod visualizer;
 
+pub use artwork::ArtworkCache;
+pub use checkpoint::{Checkpoint, Playback, Signature, position_step};
+pub use feed_model::{
+    EXPLORE_FRESH_FOR_SECS, Feed, FeedPage, Viewport, Viewports, page_to, shelf_id,
+};
+pub use likes::LikeSync;
+pub use list::{ListKind, PageRequest, TrackList};
+pub use lyrics_sync::{LyricScroll, PAD as LYRICS_PAD, ROW_HEIGHT as LYRIC_ROW_HEIGHT};
 pub use state::{RightTab, Section, Transport, TransportEvent, transport_step};
 
+use crate::feed_view::FEED_SCROLLER;
+use crate::lyrics_view::LYRICS_SCROLLER;
+use iced::widget::scrollable::AbsoluteOffset;
 use iced::{Element, Task};
-use rt_api::{ApiClient, Track};
-use rt_player::{Cmd, PlayerHandle, RepeatMode, Status};
+use rt_api::feed::Action;
+use rt_api::{ApiClient, Destination, More, Page, PlaylistBrief, Reader, Target, Track, TrackPage};
+use rt_config::session::{QueueSource, Repeat as SavedRepeat, Session};
+use rt_player::{Cmd, Notice, PlayerHandle, RestoredQueue, Status};
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// The longest side a picture is kept at, in pixels: a card is half that,
+/// so it stays sharp on a high-density screen and a page of a hundred
+/// pictures stays small in memory.
+const ARTWORK_SIDE: u32 = 256;
+
+/// The first page of a stage's feed: (title, browse id).
+fn feed_root(section: Section) -> Option<(&'static str, &'static str)> {
+    match section {
+        Section::Home => Some(feed_model::HOME_ROOT),
+        Section::Explore => Some(feed_model::EXPLORE_ROOT),
+        _ => None,
+    }
+}
+
+/// Fetch a picture and read it into pixels.
+async fn load_artwork(
+    url: String,
+) -> (
+    String,
+    std::result::Result<iced::widget::image::Handle, String>,
+) {
+    let loaded = async {
+        let bytes = rt_api::http::get_bytes(&url)
+            .await
+            .map_err(|e| e.to_string())?;
+        decode_artwork(&bytes)
+    }
+    .await;
+    (url, loaded)
+}
+
+fn decode_artwork(bytes: &[u8]) -> std::result::Result<iced::widget::image::Handle, String> {
+    let picture = image::load_from_memory(bytes)
+        .map_err(|e| e.to_string())?
+        .to_rgba8();
+    let (width, height) = (picture.width(), picture.height());
+    let picture = if width.max(height) > ARTWORK_SIDE {
+        let scale = f64::from(ARTWORK_SIDE) / f64::from(width.max(height));
+        let fit = |side: u32| (f64::from(side) * scale).round().max(1.0) as u32;
+        image::imageops::resize(
+            &picture,
+            fit(width),
+            fit(height),
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        picture
+    };
+    Ok(iced::widget::image::Handle::from_rgba(
+        picture.width(),
+        picture.height(),
+        picture.into_raw(),
+    ))
+}
 
 /// Re-exported so the binary crate needs no direct iced dependency.
 pub use iced::Result;
@@ -36,11 +113,29 @@ impl Repeat {
         }
     }
 
-    fn to_player(self) -> RepeatMode {
+    fn to_player(self) -> rt_player::RepeatMode {
         match self {
-            Repeat::Off => RepeatMode::Off,
-            Repeat::All => RepeatMode::All,
-            Repeat::One => RepeatMode::One,
+            Repeat::Off => rt_player::RepeatMode::Off,
+            Repeat::All => rt_player::RepeatMode::All,
+            Repeat::One => rt_player::RepeatMode::One,
+        }
+    }
+
+    fn saved(self) -> SavedRepeat {
+        match self {
+            Repeat::Off => SavedRepeat::Off,
+            Repeat::All => SavedRepeat::All,
+            Repeat::One => SavedRepeat::One,
+        }
+    }
+}
+
+impl From<SavedRepeat> for Repeat {
+    fn from(repeat: SavedRepeat) -> Self {
+        match repeat {
+            SavedRepeat::Off => Repeat::Off,
+            SavedRepeat::All => Repeat::All,
+            SavedRepeat::One => Repeat::One,
         }
     }
 }
@@ -51,14 +146,88 @@ pub enum Message {
     TabSelected(RightTab),
     SearchQueryChanged(String),
     SearchSubmitted,
-    SearchDone(std::result::Result<Vec<Track>, String>),
+    /// Results of the search started on `generation` of the list.
+    SearchDone(u64, std::result::Result<Vec<Track>, String>),
     TrackClicked(usize),
     PlaylistClicked(String),
+    /// Open the account's liked videos.
+    LikedClicked,
+    /// A page of the signed-in list arrived, tagged with the generation of
+    /// the list it was asked for.
+    ListPageLoaded(u64, std::result::Result<TrackPage, String>),
+    /// The first page of likes, fetched once at sign-in to prime the hearts.
+    LikedSeedLoaded(std::result::Result<TrackPage, String>),
+    LoadMorePressed,
+    /// The list scrolled: how far down, and how tall the view and its
+    /// content are.
+    ListScrolled {
+        offset_y: f32,
+        viewport: f32,
+        content: f32,
+    },
+    /// On the liked list: songs only (true) or songs and videos.
+    LikedSongsOnlyToggled(bool),
+    /// Flip the like of a row of the list, or of the current track when
+    /// `None`.
+    LikeToggled(Option<usize>),
+    /// YouTube answered a like tap: the video, the tap, the outcome.
+    LikeSaved(String, u64, std::result::Result<(), String>),
+    /// The session file was written.
+    SessionSaved(std::result::Result<(), String>),
+    /// The window was asked to close. It closes once the session is saved.
+    CloseRequested(iced::window::Id),
+    // ---- Home and Explore feeds ----
+    /// The first shelves of a page arrived: which stage, which page.
+    FeedLoaded(Section, u64, std::result::Result<Page, String>),
+    /// The shelves after those.
+    FeedMoreLoaded(Section, u64, std::result::Result<Page, String>),
+    /// The stage's scroller moved: how far down, and how tall the view and
+    /// its content are.
+    FeedScrolled {
+        offset: f32,
+        view: f32,
+        content: f32,
+    },
+    /// A mood chip on the Home strip.
+    MoodChosen(usize),
+    /// A shelf's `<` or `>`.
+    ShelfPaged {
+        shelf: String,
+        forward: bool,
+    },
+    /// A shelf's scroller said where it is.
+    ShelfScrolled {
+        shelf: String,
+        viewport: Viewport,
+    },
+    /// A card of a shelf was pressed: page, shelf, card.
+    CardPressed(u64, usize, usize),
+    /// A shelf's **More**: page, shelf.
+    MorePressed(u64, usize),
+    FeedBack,
+    FeedRetry,
+    /// An album's tracks arrived: the stage that asked, the album, the tracks.
+    AlbumLoaded(Section, Target, std::result::Result<TrackPage, String>),
+    ArtworkArrived(
+        String,
+        std::result::Result<iced::widget::image::Handle, String>,
+    ),
+    // ---- lyrics ----
+    LyricsFound(String, Option<rt_api::Lyrics>),
+    /// The lyric pane said where it is.
+    LyricsScrolled {
+        offset: f32,
+        view: f32,
+    },
+    /// Bring the sung line back to the middle after reading ahead.
+    LyricsResync,
+    /// Jump to a line of the lyrics.
+    LyricsLinePressed(usize),
+    /// Move the timing of this track's lyrics, in milliseconds.
+    LyricsNudged(i64),
     AuthStartPressed,
     AuthSessionArrived(std::result::Result<Arc<rt_api::SignInSession>, String>),
-    AuthCompleted(
-        std::result::Result<(Arc<rt_api::AuthedClient>, Vec<rt_api::PlaylistBrief>), String>,
-    ),
+    AuthCompleted(std::result::Result<(Arc<rt_api::AuthedClient>, Vec<PlaylistBrief>), String>),
     AuthDisconnectPressed,
     /// Run the starter-mix search for a sidebar playlist / mood tile.
     MoodSearch(String),
@@ -71,9 +240,7 @@ pub enum Message {
     KeyPressed(iced::keyboard::Key, iced::keyboard::Modifiers),
     BrowserCookieChanged(String),
     BrowserSignInPressed,
-    BrowserSignInDone(
-        std::result::Result<(Arc<rt_api::AuthedClient>, Vec<rt_api::PlaylistBrief>), String>,
-    ),
+    BrowserSignInDone(std::result::Result<(Arc<rt_api::AuthedClient>, Vec<PlaylistBrief>), String>),
     /// One-click flow: the login browser launched (or failed to).
     BrowserLoginLaunched(std::result::Result<Arc<rt_api::browser_login::LoginBrowser>, String>),
     /// One-click flow: the harvested cookie header (or why it never came).
@@ -96,8 +263,6 @@ pub enum Message {
     PrevPressed,
     ShuffleToggled,
     RepeatCycled,
-    ThumbsUp,
-    ThumbsDown,
     VolumeChanged(f32),
     SeekChanged(f32),
     ThemeCycled,
@@ -111,11 +276,29 @@ pub enum Message {
     EqRenamePressed,
     EqDeletePressed,
     EqUserPresetsLoaded(Vec<rt_config::Preset>),
-    LyricsLoaded(String, std::result::Result<(String, String), String>),
     PrefsFontChanged(rt_config::ui_prefs::FontChoice),
     PrefsTextSizeChanged(rt_config::ui_prefs::TextSize),
+    PrefsAutoResumeChanged(bool),
     Noop,
 }
+
+/// A message that shows itself for a few seconds and leaves.
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub text: String,
+    pub ticks_left: u32,
+}
+
+/// How long a toast stays up, in ticks of the UI loop (20 per second).
+const TOAST_TICKS: u32 = 80;
+const MAX_TOASTS: usize = 3;
+
+/// When playback gets this close to the end of the loaded pages, the next
+/// page is fetched, so a long list does not run out from under the queue.
+const PAGE_AHEAD_TRACKS: usize = 5;
+
+/// Scrolling within this many pixels of the end of a list loads its next page.
+const PAGE_AHEAD_PX: f32 = 240.0;
 
 /// UI-side EQ state. The engine holds the live truth; this mirrors what the
 /// sliders show and remembers gains while bypassed.
@@ -140,13 +323,12 @@ impl Default for EqUiState {
     }
 }
 
-/// Lyrics shown in the right panel: parsed at the boundary into owned
-/// strings, keyed by the video they belong to.
+/// The lyrics of the track on show, keyed by the video they belong to.
+/// `lyrics` is `None` once it is known the track has none.
 #[derive(Debug, Clone)]
 pub struct LyricsState {
     pub video_id: String,
-    pub lines: Vec<String>,
-    pub source: String,
+    pub lyrics: Option<rt_api::Lyrics>,
 }
 
 /// Google account sign-in state for the sidebar.
@@ -159,7 +341,7 @@ pub enum AuthState {
         verification_url: String,
     },
     SignedIn {
-        playlists: Vec<rt_api::PlaylistBrief>,
+        playlists: Vec<PlaylistBrief>,
     },
 }
 
@@ -167,7 +349,6 @@ pub struct BzvibsApp {
     pub section: Section,
     pub tab: RightTab,
     pub search_query: String,
-    pub results: Vec<Track>,
     pub status: Status,
     pub shuffle: bool,
     pub repeat: Repeat,
@@ -208,6 +389,46 @@ pub struct BzvibsApp {
     pub authed: Option<Arc<rt_api::AuthedClient>>,
     pub player: Option<PlayerHandle>,
     pub api: Option<Arc<ApiClient>>,
+    /// The right panel's list: search results, a playlist, or the likes.
+    pub list: TrackList,
+    /// The generation of the list the playing queue was started from. While
+    /// it matches the list's, an edit to the list is the same edit to the
+    /// queue.
+    pub queue_generation: Option<u64>,
+    /// Where that queue came from, for the saved session.
+    queue_source: Option<QueueSource>,
+    /// Every video id the account is known to like.
+    pub liked_ids: HashSet<String>,
+    like_sync: LikeSync,
+    /// True once this run asked for the first page of likes.
+    liked_seeded: bool,
+    /// Video ids the engine could not load this run.
+    pub unavailable: HashSet<String>,
+    pub toasts: Vec<Toast>,
+    /// The engine notice last shown; notices are counted, so each shows once.
+    last_notice: u64,
+    checkpoint: Checkpoint,
+    /// Where the track being restored should stand, until the engine has it.
+    pending_resume: Option<(String, f64)>,
+    session_warned: bool,
+    /// A launch that starts a track by `RT_PLAY` is a look at the app, not a
+    /// sitting at it: it never writes over the saved session.
+    probe_launch: bool,
+    /// The Home feed and the Explore page: a stack of pages each, the one
+    /// on show last.
+    pub home: Feed,
+    pub explore: Feed,
+    /// When Explore was last read; a copy is kept for half an hour.
+    explore_read_at: Option<Instant>,
+    /// What each shelf's scroller on show last said about itself.
+    pub viewports: Viewports,
+    /// Every picture on show, being fetched, or given up on.
+    pub artwork: ArtworkCache,
+    /// The lyric pane's scrolling: which line is followed and whether the
+    /// user is reading ahead.
+    pub lyric_scroll: LyricScroll,
+    /// The line of the lyrics being sung, worked out each tick.
+    pub lyric_line: Option<usize>,
 }
 
 impl Default for BzvibsApp {
@@ -221,7 +442,6 @@ impl Default for BzvibsApp {
             },
             tab: RightTab::UpNext,
             search_query: String::new(),
-            results: Vec::new(),
             status: Status::default(),
             shuffle: false,
             repeat: Repeat::Off,
@@ -253,6 +473,26 @@ impl Default for BzvibsApp {
             authed: None,
             player: PlayerHandle::spawn().ok(),
             api: ApiClient::new().ok().map(Arc::new),
+            list: TrackList::default(),
+            queue_generation: None,
+            queue_source: None,
+            liked_ids: HashSet::new(),
+            like_sync: LikeSync::new(),
+            liked_seeded: false,
+            unavailable: HashSet::new(),
+            toasts: Vec::new(),
+            last_notice: 0,
+            checkpoint: Checkpoint::new(),
+            pending_resume: None,
+            session_warned: false,
+            probe_launch: std::env::var_os("RT_PLAY").is_some(),
+            home: Feed::default(),
+            explore: Feed::default(),
+            explore_read_at: None,
+            viewports: Viewports::new(),
+            artwork: ArtworkCache::default(),
+            lyric_scroll: LyricScroll::default(),
+            lyric_line: None,
         }
     }
 }
@@ -291,6 +531,457 @@ impl BzvibsApp {
         BzvibsApp::default()
     }
 
+    fn toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            ticks_left: TOAST_TICKS,
+        });
+        let extra = self.toasts.len().saturating_sub(MAX_TOASTS);
+        self.toasts.drain(..extra);
+    }
+
+    /// True while the playing queue is the list on show, so a change to the
+    /// list (a page, a like, the songs-only filter) is a change to the queue.
+    pub fn queue_is_this_list(&self) -> bool {
+        self.queue_generation == Some(self.list.generation)
+    }
+
+    fn sync_queue(&self) {
+        if self.queue_is_this_list()
+            && let Some(player) = &self.player
+        {
+            player.send(Cmd::SyncQueue(self.list.queue()));
+        }
+    }
+
+    /// Fetch a page of the signed-in list.
+    fn fetch_page(&mut self, request: PageRequest) -> Task<Message> {
+        let Some(client) = self.authed.clone() else {
+            self.list.abandon();
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                let token = request.token.as_deref();
+                let page = match &request.kind {
+                    ListKind::Playlist { id, .. } => client.playlist_page(id, token).await,
+                    _ => client.liked_page(token).await,
+                };
+                (request.generation, page)
+            },
+            |(generation, page)| Message::ListPageLoaded(generation, page),
+        )
+    }
+
+    fn open_list(&mut self, kind: ListKind) -> Task<Message> {
+        let request = self.list.begin(kind);
+        self.fetch_page(request)
+    }
+
+    fn load_next_page(&mut self) -> Task<Message> {
+        self.list
+            .next_page()
+            .map_or_else(Task::none, |request| self.fetch_page(request))
+    }
+
+    // ---- Home and Explore feeds ----
+
+    /// Whichever client can read pages: the signed-in one when there is one
+    /// (Home is personalised), otherwise the anonymous one.
+    fn reader(&self) -> Option<Reader> {
+        Reader::pick(self.api.clone(), self.authed.clone())
+    }
+
+    fn feed_of(&mut self, section: Section) -> Option<&mut Feed> {
+        match section {
+            Section::Home => Some(&mut self.home),
+            Section::Explore => Some(&mut self.explore),
+            _ => None,
+        }
+    }
+
+    /// Read a page of a feed: its first shelves, or the ones after `more`.
+    fn read_feed(
+        &self,
+        section: Section,
+        target: Target,
+        generation: u64,
+        more: Option<More>,
+    ) -> Task<Message> {
+        let first = more.is_none();
+        let Some(reader) = self.reader() else {
+            return Task::done(Message::FeedLoaded(
+                section,
+                generation,
+                Err("this build has no way to reach YouTube Music".to_string()),
+            ));
+        };
+        Task::perform(
+            async move {
+                let answer = reader.feed(&target, more.as_ref()).await;
+                (generation, answer)
+            },
+            move |(generation, answer)| {
+                if first {
+                    Message::FeedLoaded(section, generation, answer)
+                } else {
+                    Message::FeedMoreLoaded(section, generation, answer)
+                }
+            },
+        )
+    }
+
+    /// Open a stage: read its feed the first time, and read Explore again
+    /// once its copy has gone stale.
+    fn enter_feed(&mut self, section: Section) -> Task<Message> {
+        let stale = section == Section::Explore
+            && self
+                .explore_read_at
+                .is_none_or(|at| at.elapsed().as_secs() >= EXPLORE_FRESH_FOR_SECS);
+        let Some(feed) = self.feed_of(section) else {
+            return Task::none();
+        };
+        if stale && !feed.pages.is_empty() {
+            let Some((target, generation)) = feed.retry() else {
+                return Task::none();
+            };
+            return self.read_feed(section, target, generation, None);
+        }
+        let Some(root) = feed_root(section) else {
+            return Task::none();
+        };
+        let (generation, read) = feed.enter(root);
+        if !read {
+            return Task::none();
+        }
+        let target = feed
+            .current()
+            .map(|page| page.target.clone())
+            .unwrap_or_else(|| Target::new(root.0, root.1));
+        self.read_feed(section, target, generation, None)
+    }
+
+    /// Follow a link into YouTube Music. A playlist, the likes or an album
+    /// opens in the list panel; anything else is a page of shelves, drilled
+    /// into on the stage it was pressed on.
+    fn follow(&mut self, target: &Target) -> Task<Message> {
+        match target.destination() {
+            Destination::Liked => self.open_list(ListKind::Liked),
+            Destination::Playlist => self.open_list(ListKind::Playlist {
+                id: target.browse_id.clone(),
+                title: target.title.clone(),
+            }),
+            Destination::Album => {
+                let Some(reader) = self.reader() else {
+                    return Task::none();
+                };
+                let section = self.section;
+                let target = target.clone();
+                Task::perform(
+                    async move {
+                        let tracks = reader.album(&target.browse_id).await;
+                        (target, tracks)
+                    },
+                    move |(target, tracks)| Message::AlbumLoaded(section, target, tracks),
+                )
+            }
+            Destination::Page => {
+                let section = self.section;
+                let Some(feed) = self.feed_of(section) else {
+                    return Task::none();
+                };
+                // Drilling in from a stage whose own page is not open yet
+                // still leaves somewhere to go back to. That page is read
+                // when the user goes back to it, not now: only the page on
+                // show takes an answer.
+                if feed.pages.is_empty()
+                    && let Some(root) = feed_root(section)
+                {
+                    feed.enter(root);
+                }
+                let generation = feed.open(target.clone());
+                self.viewports.clear();
+                self.read_feed(section, target.clone(), generation, None)
+            }
+        }
+    }
+
+    /// Start a queue and show it in the list panel.
+    fn start_queue(&mut self, tracks: Vec<Track>, start: usize, title: String) {
+        if tracks.is_empty() {
+            return;
+        }
+        let start = start.min(tracks.len() - 1);
+        self.list.begin(ListKind::Shelf { title });
+        self.list.set(tracks.clone());
+        self.queue_generation = Some(self.list.generation);
+        self.queue_source = None;
+        if let Some(player) = &self.player {
+            player.send(Cmd::PlayQueue(tracks, start));
+        }
+    }
+
+    /// A card of a shelf was pressed: it plays, with the rest of its shelf
+    /// after it; or it leads to a playlist, an album or a page of shelves.
+    fn press_card(&mut self, generation: u64, shelf: usize, index: usize) -> Task<Message> {
+        let section = self.section;
+        let Some(feed) = self.feed_of(section) else {
+            return Task::none();
+        };
+        // A card of a page the user has already left does nothing.
+        if feed.generation() != generation {
+            return Task::none();
+        }
+        let Some(shelf) = feed.current().and_then(|page| page.shelves.get(shelf)) else {
+            return Task::none();
+        };
+        let Some(card) = shelf.items.get(index) else {
+            return Task::none();
+        };
+        let action = card.action.clone();
+        let shelf_title = shelf.title.clone();
+        let queue: Vec<Track> = shelf
+            .items
+            .iter()
+            .filter_map(|item| item.track.clone())
+            .collect();
+        let pressed = card.track.as_ref().map(|track| track.video_id.clone());
+        match action {
+            Action::None => Task::none(),
+            Action::Play => {
+                let start = queue
+                    .iter()
+                    .position(|track| Some(&track.video_id) == pressed.as_ref())
+                    .unwrap_or(0);
+                self.start_queue(queue, start, shelf_title);
+                Task::none()
+            }
+            Action::Browse(target) => self.follow(&target),
+        }
+    }
+
+    /// Ask a scroller to go to an offset: across, down, or either alone.
+    fn scroll_to(id: &str, x: Option<f32>, y: Option<f32>) -> Task<Message> {
+        iced::widget::operation::scroll_to(
+            iced::widget::Id::from(id.to_string()),
+            AbsoluteOffset { x, y },
+        )
+    }
+
+    /// How many timed lines the lyrics on show have.
+    fn lyric_lines(&self) -> usize {
+        self.lyrics
+            .as_ref()
+            .and_then(|state| state.lyrics.as_ref())
+            .and_then(|lyrics| lyrics.timed.as_ref())
+            .map_or(0, |lines| lines.len())
+    }
+
+    /// The state a heart shows: an unconfirmed tap counts, since that is
+    /// what the user just asked for.
+    pub fn liked_shown(&self, video_id: &str) -> bool {
+        self.like_sync
+            .shown_liked(video_id, self.liked_ids.contains(video_id))
+    }
+
+    /// Put the account's like state for a track on screen, everywhere it
+    /// shows: the hearts, and the liked list when that is the list on show.
+    fn apply_like(&mut self, track: &Track, liked: bool) {
+        if liked {
+            self.liked_ids.insert(track.video_id.clone());
+        } else {
+            self.liked_ids.remove(&track.video_id);
+        }
+        self.list.set_liked(track, liked);
+        self.sync_queue();
+        self.store_liked_ids();
+    }
+
+    fn store_liked_ids(&mut self) {
+        if let Err(e) = rt_config::session::store_liked_ids(&self.liked_ids) {
+            eprintln!("[likes] cache save failed: {e}");
+        }
+    }
+
+    fn forget_likes(&mut self) {
+        self.liked_ids.clear();
+        self.like_sync.clear();
+        self.liked_seeded = false;
+    }
+
+    fn signed_in(
+        &mut self,
+        client: Arc<rt_api::AuthedClient>,
+        playlists: Vec<PlaylistBrief>,
+    ) -> Task<Message> {
+        self.auth_loading = false;
+        self.browser_cookie = None;
+        self.auth_open = false;
+        self.auth_advanced = false;
+        self.auth_session = None;
+        self.authed = Some(client.clone());
+        self.auth = AuthState::SignedIn { playlists };
+        self.status.error = None;
+        // Prime the hearts once a run, and only when nothing is cached: the
+        // liked pages say which tracks are liked for free.
+        let mut tasks = Vec::new();
+        if self.liked_ids.is_empty() && !self.liked_seeded {
+            self.liked_seeded = true;
+            tasks.push(Task::perform(
+                async move { client.liked_page(None).await },
+                Message::LikedSeedLoaded,
+            ));
+        }
+        // Home is personalised: what was read without an account is not
+        // this account's Home. Either stage on show is read now, if it was
+        // waiting for the account; Explore, which is the same for
+        // everyone, only when it has never been read.
+        self.home = Feed::default();
+        if matches!(self.section, Section::Home | Section::Explore) {
+            tasks.push(self.enter_feed(self.section));
+        }
+        Task::batch(tasks)
+    }
+
+    fn signed_out(&mut self) {
+        self.auth = AuthState::SignedOut;
+        self.authed = None;
+        self.auth_session = None;
+        self.forget_likes();
+        rt_config::session::clear_liked_ids();
+        // The account's Home is not the anonymous one either.
+        self.home = Feed::default();
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        // Remember the last audible level: it is what unmute and the saved
+        // session bring back.
+        if self.volume > 0.0 {
+            self.mute_level = self.volume;
+        }
+        if let Some(p) = &self.player {
+            p.send(Cmd::SetVolume((self.volume * 1000.0) as u32));
+        }
+    }
+
+    fn toggle_mute(&mut self) {
+        if self.volume > 0.0 {
+            self.mute_level = self.volume;
+            self.set_volume(0.0);
+        } else {
+            let back = if self.mute_level > 0.0 {
+                self.mute_level
+            } else {
+                1.0
+            };
+            self.set_volume(back);
+        }
+    }
+
+    /// Where the current track stands, for the session. A track still on its
+    /// way in stands where the session it was restored from left it; any
+    /// other starts from the top.
+    fn session_position(&self) -> f64 {
+        use rt_player::TransportState::*;
+        match &self.status.transport {
+            Playing | Paused => self.status.position_secs,
+            Loading(_) => self
+                .pending_resume
+                .as_ref()
+                .filter(|(id, _)| {
+                    self.status
+                        .current
+                        .as_ref()
+                        .is_some_and(|t| &t.video_id == id)
+                })
+                .map_or(0.0, |(_, at)| *at),
+            Stopped => 0.0,
+        }
+    }
+
+    fn session(&self) -> Session {
+        Session {
+            tracks: self.status.queue.to_vec(),
+            order: self.status.order.to_vec(),
+            cursor: self.status.queue_index,
+            shuffle: self.shuffle,
+            repeat: self.repeat.saved(),
+            position_secs: self.session_position(),
+            volume: if self.volume > 0.0 {
+                self.volume
+            } else {
+                self.mute_level
+            },
+            muted: self.volume == 0.0,
+            source: self.queue_source.clone(),
+            updated_at: 0,
+        }
+        .with_now()
+    }
+
+    fn signature(&self) -> Signature {
+        use rt_player::TransportState::*;
+        Signature {
+            video_id: self.status.current.as_ref().map(|t| t.video_id.clone()),
+            transport: match self.status.transport {
+                Stopped => Playback::Stopped,
+                Loading(_) => Playback::Loading,
+                Playing => Playback::Playing,
+                Paused => Playback::Paused,
+            },
+            queue_len: self.status.queue_len,
+            queue_index: self.status.queue_index,
+            shuffle: self.shuffle,
+            repeat: self.repeat.to_player(),
+            volume: (self.volume.to_bits(), self.mute_level.to_bits()),
+            position_step: position_step(self.session_position()),
+        }
+    }
+
+    /// Put the last session back: the player bar shows its track and queue,
+    /// paused where it stood, and the panel lists the queue. `false` when
+    /// there was nothing to restore, so the caller fills the stage instead.
+    fn restore_session(&mut self) -> bool {
+        let Some(session) = rt_config::session::load_session() else {
+            return false;
+        };
+        let Some(standing) = session.current() else {
+            return false;
+        };
+        self.volume = if session.muted { 0.0 } else { session.volume };
+        self.mute_level = session.volume;
+        self.shuffle = session.shuffle;
+        self.repeat = session.repeat.into();
+        let source = session.source.clone();
+        let request = self.list.begin(ListKind::Restored {
+            source: source.clone(),
+        });
+        self.list.set(session.tracks.clone());
+        self.queue_generation = Some(request.generation);
+        self.queue_source = source;
+        self.pending_resume = Some((standing.video_id.clone(), session.position_secs));
+        self.checkpoint.reset();
+        let repeat = self.repeat.to_player();
+        let volume = (self.volume * 1000.0) as u32;
+        let auto_resume = self.prefs.auto_resume;
+        if let Some(player) = &self.player {
+            player.send(Cmd::SetVolume(volume));
+            player.send(Cmd::RestoreQueue(RestoredQueue {
+                tracks: session.tracks,
+                order: session.order,
+                cursor: session.cursor,
+                shuffle: session.shuffle,
+                repeat,
+                position_secs: session.position_secs,
+            }));
+            if auto_resume {
+                player.send(Cmd::Resume);
+            }
+        }
+        true
+    }
+
     /// Connect with a cookie the user already proved (one-click harvest
     /// or validated paste): build the session, persist the credential,
     /// load playlists. Shared by both entry points so they cannot drift.
@@ -311,17 +1002,72 @@ impl BzvibsApp {
         )
     }
 
-    /// Boot with content already loading: the default query fills the stage
-    /// and the queue without a keystroke, and a stored Google token (if any)
-    /// restores the signed-in session.
+    /// Boot with content already loading. A saved session puts the player
+    /// bar back as it was left; without one, the default query fills the
+    /// stage and the queue without a keystroke. A stored Google session, if
+    /// any, restores the signed-in state.
     pub fn boot() -> (BzvibsApp, Task<Message>) {
         let mut app = BzvibsApp::new();
-        app.search_query = DEFAULT_QUERY.to_string();
-        let search = app.update(Message::SearchSubmitted);
-        let presets = Task::perform(
+        app.liked_ids = rt_config::session::load_liked_ids();
+        let mut tasks = Vec::new();
+        if !app.restore_session() {
+            app.search_query = DEFAULT_QUERY.to_string();
+            tasks.push(app.update(Message::SearchSubmitted));
+        }
+        tasks.push(Task::perform(
             async { rt_config::list_user() },
             Message::EqUserPresetsLoaded,
-        );
+        ));
+        // The stage on show reads its feed. With a stored sign-in it waits
+        // for the account, so Home is personalised from its first moment.
+        let stored_session =
+            rt_api::load_browser_cookie().is_some() || matches!(rt_api::load_token(), Ok(Some(_)));
+        if matches!(app.section, Section::Home | Section::Explore) && !stored_session {
+            tasks.push(app.enter_feed(app.section));
+        }
+        // Launch-time hooks, like RT_SECTION, so a run can be set up for a
+        // look without touching the mouse: open a page of the feed, select
+        // a right-panel tab, and start one track playing, muted.
+        if let Ok(open) = std::env::var("RT_OPEN") {
+            let (browse_id, params) = open
+                .split_once(':')
+                .map_or((open.as_str(), None), |(id, params)| {
+                    (id, Some(params.to_string()))
+                });
+            if !browse_id.is_empty() {
+                let mut target = Target::new(browse_id.to_string(), browse_id.to_string());
+                target.params = params;
+                tasks.push(app.follow(&target));
+            }
+        }
+        if let Ok(tab) = std::env::var("RT_TAB") {
+            app.tab = match tab.as_str() {
+                "lyrics" => RightTab::Lyrics,
+                "related" => RightTab::Related,
+                _ => RightTab::UpNext,
+            };
+        }
+        if let Ok(play) = std::env::var("RT_PLAY")
+            && let [video_id, title, artist, duration] = play.split('|').collect::<Vec<_>>()[..]
+        {
+            app.volume = 0.0;
+            app.mute_level = 1.0;
+            app.start_queue(
+                vec![Track {
+                    video_id: video_id.into(),
+                    title: title.into(),
+                    artist: artist.into(),
+                    album: None,
+                    duration: duration.into(),
+                    kind: rt_api::TrackKind::Song,
+                }],
+                0,
+                "RT_PLAY".into(),
+            );
+            if let Some(player) = &app.player {
+                player.send(Cmd::SetVolume(0));
+            }
+        }
         // Restore a previous session from the OS credential store. The
         // browser-cookie credential is tried first (the primary path); its
         // restore is async because the client fetches the session version.
@@ -375,7 +1121,8 @@ impl BzvibsApp {
                 }
             }
         };
-        (app, Task::batch([search, presets, auth]))
+        tasks.push(auth);
+        (app, Task::batch(tasks))
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -384,8 +1131,18 @@ impl BzvibsApp {
                 // Clicking navigation means the search field is not in use.
                 self.typing = false;
                 self.section = s;
+                return self.enter_feed(s);
             }
-            Message::TabSelected(t) => self.tab = t,
+            Message::TabSelected(t) => {
+                self.tab = t;
+                // Opening the lyric pane brings the sung line to the
+                // middle, wherever the pane was left.
+                if t == RightTab::Lyrics {
+                    let active = self.lyric_line;
+                    let lines = self.lyric_lines();
+                    self.lyric_scroll.resync(active, lines, Instant::now());
+                }
+            }
             Message::SearchQueryChanged(q) => {
                 // Typing in the field: bare-key shortcuts must not fire.
                 self.typing = true;
@@ -399,25 +1156,318 @@ impl BzvibsApp {
                 let Some(api) = self.api.clone() else {
                     return Task::none();
                 };
+                let request = self.list.begin(ListKind::Search {
+                    query: query.clone(),
+                });
                 return Task::perform(
                     async move { api.search_songs(&query).await.map_err(|e| e.to_string()) },
-                    Message::SearchDone,
+                    move |result| Message::SearchDone(request.generation, result),
                 );
             }
-            Message::SearchDone(Ok(tracks)) => {
+            Message::SearchDone(generation, Ok(tracks)) => {
                 // Results land in the queue panel; the section stays where
                 // the user is (and the boot search must not stomp an
-                // RT_SECTION override).
-                self.results = tracks;
+                // RT_SECTION override). A search the user has left behind
+                // is dropped.
+                if generation == self.list.generation {
+                    self.list.set(tracks);
+                }
+            }
+            Message::SearchDone(generation, Err(e)) => {
+                if generation == self.list.generation {
+                    self.status.error = Some(format!("search: {e}"));
+                }
             }
             Message::PlaylistClicked(id) => {
-                let Some(client) = self.authed.clone() else {
+                // The library listing already carries the browse form of
+                // the id; either is accepted.
+                let title = match &self.auth {
+                    AuthState::SignedIn { playlists } => playlists
+                        .iter()
+                        .find(|pl| pl.id == id)
+                        .map_or_else(|| "Playlist".to_string(), |pl| pl.title.clone()),
+                    _ => "Playlist".to_string(),
+                };
+                return self.open_list(ListKind::Playlist { id, title });
+            }
+            Message::LikedClicked => return self.open_list(ListKind::Liked),
+            Message::ListPageLoaded(generation, result) => match result {
+                Ok(page) => {
+                    let liked: Vec<String> = page
+                        .liked_ids
+                        .iter()
+                        .filter(|id| self.liked_ids.insert((*id).clone()))
+                        .cloned()
+                        .collect();
+                    if !liked.is_empty() {
+                        self.store_liked_ids();
+                    }
+                    if self.list.page_loaded(generation, page) {
+                        self.sync_queue();
+                    }
+                }
+                Err(e) => {
+                    if self.list.page_failed(generation) {
+                        self.status.error = Some(format!("playlist: {e}"));
+                    }
+                }
+            },
+            Message::LikedSeedLoaded(Ok(page)) => {
+                self.liked_ids.extend(page.liked_ids);
+                self.store_liked_ids();
+            }
+            Message::LikedSeedLoaded(Err(e)) => {
+                // The hearts just read the cache until the list is opened.
+                eprintln!("[likes] could not prime the liked state: {e}");
+            }
+            Message::LoadMorePressed => return self.load_next_page(),
+            Message::ListScrolled {
+                offset_y,
+                viewport,
+                content,
+            } => {
+                let below = content - viewport - offset_y;
+                if below <= PAGE_AHEAD_PX {
+                    return self.load_next_page();
+                }
+            }
+            Message::LikedSongsOnlyToggled(songs_only) => {
+                self.list.songs_only = songs_only;
+                // The queue is what is in view: a video hidden now leaves it.
+                self.sync_queue();
+            }
+            Message::LikeToggled(index) => {
+                let track = match index {
+                    Some(i) => self.list.tracks.get(i).cloned(),
+                    None => self.status.current.clone(),
+                };
+                let Some(track) = track else {
                     return Task::none();
                 };
-                return Task::perform(
-                    async move { client.playlist_tracks(&id).await },
-                    Message::SearchDone,
-                );
+                if self.authed.is_none() {
+                    self.toast("Sign in with Google to like tracks.");
+                    return Task::none();
+                }
+                let shown = self
+                    .like_sync
+                    .shown_liked(&track.video_id, self.liked_ids.contains(&track.video_id));
+                // Optimistic: the heart flips now; YouTube hears about it
+                // once the taps settle (see Tick).
+                self.apply_like(&track, !shown);
+                self.like_sync.tap(&track, !shown, Instant::now());
+            }
+            Message::LikeSaved(video_id, tap, result) => {
+                // An answer for a tap a newer tap has superseded changes
+                // nothing: the newer state stands, and its own answer settles it.
+                let Some(tap) = self.like_sync.answered(&video_id, tap) else {
+                    return Task::none();
+                };
+                if let Err(e) = result {
+                    eprintln!("[likes] {} → {}: {e}", tap.track.video_id, tap.liked);
+                    self.apply_like(&tap.track, !tap.liked);
+                    self.toast("Couldn't save that like — undone.");
+                }
+            }
+            Message::SessionSaved(result) => {
+                self.checkpoint.finished();
+                if let Err(e) = result {
+                    eprintln!("[session] save failed: {e}");
+                    if !self.session_warned {
+                        self.session_warned = true;
+                        self.toast("Couldn't save your playback session.");
+                    }
+                }
+            }
+            Message::CloseRequested(id) => {
+                // The last checkpoint may be seconds old: write where the
+                // track really stands before the window goes.
+                if self.probe_launch {
+                    // The track an RT_PLAY launch started is no one's session.
+                } else if self.status.queue.is_empty() {
+                    rt_config::session::clear_session();
+                } else if let Err(e) = rt_config::session::store_session(&self.session()) {
+                    eprintln!("[session] save on close failed: {e}");
+                }
+                if let Some(p) = &self.player {
+                    p.send(Cmd::Shutdown);
+                }
+                return iced::window::close(id);
+            }
+            // ---- Home and Explore feeds ----
+            Message::FeedLoaded(section, generation, result) => {
+                if section == Section::Explore && result.is_ok() {
+                    self.explore_read_at = Some(Instant::now());
+                }
+                if let Some(feed) = self.feed_of(section) {
+                    feed.loaded(generation, result);
+                }
+            }
+            Message::FeedMoreLoaded(section, generation, result) => {
+                if let Some(feed) = self.feed_of(section) {
+                    feed.more_loaded(generation, result);
+                }
+            }
+            Message::FeedScrolled {
+                offset,
+                view,
+                content,
+            } => {
+                // The end of the loaded shelves is close: bring in the next
+                // ones, one page at a time.
+                let section = self.section;
+                let Some(feed) = self.feed_of(section) else {
+                    return Task::none();
+                };
+                if !feed.near_end(view, content, offset) {
+                    return Task::none();
+                }
+                let generation = feed.generation();
+                let Some(more) = feed.next_page(generation) else {
+                    return Task::none();
+                };
+                let Some(target) = feed.current().map(|page| page.target.clone()) else {
+                    return Task::none();
+                };
+                return self.read_feed(section, target, generation, Some(more));
+            }
+            Message::MoodChosen(chip) => {
+                let section = self.section;
+                let Some(feed) = self.feed_of(section) else {
+                    return Task::none();
+                };
+                let Some(generation) = feed.choose_mood(chip) else {
+                    return Task::none();
+                };
+                let Some(target) = feed.current().map(|page| page.target.clone()) else {
+                    return Task::none();
+                };
+                self.viewports.clear();
+                return self.read_feed(section, target, generation, None);
+            }
+            Message::ShelfPaged { shelf, forward } => {
+                let target = page_to(self.viewports.get(&shelf).copied(), forward);
+                return Self::scroll_to(&shelf, Some(target), None);
+            }
+            Message::ShelfScrolled { shelf, viewport } => {
+                self.viewports.insert(shelf, viewport);
+            }
+            Message::CardPressed(generation, shelf, index) => {
+                return self.press_card(generation, shelf, index);
+            }
+            Message::MorePressed(generation, shelf) => {
+                let section = self.section;
+                let Some(feed) = self.feed_of(section) else {
+                    return Task::none();
+                };
+                if feed.generation() != generation {
+                    return Task::none();
+                }
+                let more = feed
+                    .current()
+                    .and_then(|page| page.shelves.get(shelf))
+                    .and_then(|shelf| shelf.more.clone());
+                let Some(more) = more else {
+                    return Task::none();
+                };
+                return self.follow(&more);
+            }
+            Message::FeedBack => {
+                let section = self.section;
+                let again = {
+                    let Some(feed) = self.feed_of(section) else {
+                        return Task::none();
+                    };
+                    if !feed.back() {
+                        return Task::none();
+                    }
+                    // The page come back to may still be waiting for its
+                    // first shelves: an answer for it was dropped while it
+                    // was not on show, so ask again.
+                    match feed.current() {
+                        Some(page) if page.loading && page.is_empty() => feed.retry(),
+                        _ => None,
+                    }
+                };
+                self.viewports.clear();
+                let mut tasks = vec![Self::scroll_to(FEED_SCROLLER, None, Some(0.0))];
+                if let Some((target, generation)) = again {
+                    tasks.push(self.read_feed(section, target, generation, None));
+                }
+                return Task::batch(tasks);
+            }
+            Message::FeedRetry => {
+                let section = self.section;
+                let Some(feed) = self.feed_of(section) else {
+                    return Task::none();
+                };
+                let Some((target, generation)) = feed.retry() else {
+                    return Task::none();
+                };
+                return self.read_feed(section, target, generation, None);
+            }
+            Message::AlbumLoaded(_section, target, result) => match result {
+                // An album plays from its first track, and shows in the
+                // list panel.
+                Ok(tracks) if !tracks.tracks.is_empty() => {
+                    self.start_queue(tracks.tracks, 0, target.title);
+                }
+                Ok(_) => self.toast(format!("“{}” has nothing to play", target.title)),
+                Err(e) => self.toast(format!("Couldn't open “{}”: {e}", target.title)),
+            },
+            Message::ArtworkArrived(url, result) => self.artwork.arrived(&url, result),
+            // ---- lyrics ----
+            Message::LyricsFound(video_id, found) => {
+                self.lyrics_loading_for = None;
+                if let Some(lyrics) = &found
+                    && let Err(e) = rt_config::lyrics_cache::store_lyrics(&video_id, lyrics)
+                {
+                    eprintln!("[lyrics] cache save failed: {e}");
+                }
+                self.lyrics = Some(LyricsState {
+                    video_id,
+                    lyrics: found,
+                });
+                self.lyric_scroll.reset();
+                self.lyric_line = None;
+            }
+            Message::LyricsScrolled { offset, view } => {
+                self.lyric_scroll.scrolled(offset, view, Instant::now());
+            }
+            Message::LyricsResync => {
+                let active = self.lyric_line;
+                let lines = self.lyric_lines();
+                self.lyric_scroll.resync(active, lines, Instant::now());
+            }
+            Message::LyricsLinePressed(index) => {
+                // Jump to where the line is sung — its stamp, moved by any
+                // nudge this track has.
+                let Some(start) = self
+                    .lyrics
+                    .as_ref()
+                    .and_then(|state| state.lyrics.as_ref())
+                    .and_then(|lyrics| lyrics.starts_at_ms(index))
+                else {
+                    return Task::none();
+                };
+                let total = self.status.duration_secs.max(0.001);
+                let fraction = (start as f64 / 1000.0 / total).clamp(0.0, 1.0) as f32;
+                if let Some(p) = &self.player {
+                    p.send(Cmd::Seek(fraction));
+                }
+            }
+            Message::LyricsNudged(delta) => {
+                // This track's timing runs early or late against the audio:
+                // move it, and remember it for next time.
+                let Some(state) = self.lyrics.as_mut() else {
+                    return Task::none();
+                };
+                let Some(lyrics) = state.lyrics.as_mut() else {
+                    return Task::none();
+                };
+                lyrics.offset_ms += delta;
+                if let Err(e) = rt_config::lyrics_cache::store_lyrics(&state.video_id, lyrics) {
+                    eprintln!("[lyrics] cache save failed: {e}");
+                }
             }
             Message::AuthStartPressed => {
                 if !matches!(self.auth, AuthState::SignedOut) || self.auth_loading {
@@ -433,9 +1483,7 @@ impl BzvibsApp {
                 self.status.error = None;
                 self.auth_loading = true;
                 return Task::perform(
-                    async move {
-                        rt_api::browser_login::open_login_browser().map(Arc::new)
-                    },
+                    async move { rt_api::browser_login::open_login_browser().map(Arc::new) },
                     Message::BrowserLoginLaunched,
                 );
             }
@@ -513,13 +1561,7 @@ impl BzvibsApp {
                 return self.connect_with_cookie(cookie);
             }
             Message::BrowserSignInDone(Ok((client, playlists))) => {
-                self.auth_loading = false;
-                self.browser_cookie = None;
-                self.auth_open = false;
-                self.auth_advanced = false;
-                self.authed = Some(client);
-                self.auth = AuthState::SignedIn { playlists };
-                self.status.error = None;
+                return self.signed_in(client, playlists);
             }
             Message::BrowserSignInDone(Err(e)) => {
                 eprintln!("[auth] browser sign-in failed: {e}");
@@ -592,19 +1634,12 @@ impl BzvibsApp {
                 self.status.error = Some(e);
             }
             Message::AuthCompleted(Ok((client, playlists))) => {
-                self.auth_loading = false;
-                self.authed = Some(client);
-                self.auth = AuthState::SignedIn { playlists };
-                self.auth_session = None;
-                self.auth_open = false;
-                self.auth_advanced = false;
-                self.status.error = None;
+                return self.signed_in(client, playlists);
             }
             Message::AuthCompleted(Err(e)) => {
                 eprintln!("[auth] sign-in failed: {e}");
                 self.auth_loading = false;
-                self.auth = AuthState::SignedOut;
-                self.auth_session = None;
+                self.signed_out();
                 self.status.error = Some(format!("sign-in: {e}"));
             }
             Message::AuthDisconnectPressed => {
@@ -613,9 +1648,7 @@ impl BzvibsApp {
                 }
                 // Drop whichever credential was in use.
                 rt_api::clear_browser_cookie();
-                self.auth = AuthState::SignedOut;
-                self.authed = None;
-                self.auth_session = None;
+                self.signed_out();
             }
             Message::MoodSearch(query) => {
                 // Sidebar starter mixes and Explore mood tiles are real
@@ -712,26 +1745,9 @@ impl BzvibsApp {
                         } else {
                             -0.05
                         };
-                        self.volume = (self.volume + step).clamp(0.0, 1.0);
-                        if let Some(p) = &self.player {
-                            p.send(Cmd::SetVolume((self.volume * 1000.0) as u32));
-                        }
+                        self.set_volume(self.volume + step);
                     }
-                    Shortcut::Mute => {
-                        if self.volume > 0.0 {
-                            self.mute_level = self.volume;
-                            self.volume = 0.0;
-                        } else {
-                            self.volume = if self.mute_level > 0.0 {
-                                self.mute_level
-                            } else {
-                                1.0
-                            };
-                        }
-                        if let Some(p) = &self.player {
-                            p.send(Cmd::SetVolume((self.volume * 1000.0) as u32));
-                        }
-                    }
+                    Shortcut::Mute => self.toggle_mute(),
                     Shortcut::FocusSearch => {
                         self.typing = true;
                         return iced::widget::operation::focus(SEARCH_INPUT_ID.to_string());
@@ -741,28 +1757,60 @@ impl BzvibsApp {
                     Shortcut::Library => self.section = Section::Library,
                     Shortcut::Equalizer => self.section = Section::Equalizer,
                     Shortcut::Like => {
-                        // Same path as the thumbs-up button: the like API
-                        // needs the signed-in client and is not wired yet.
-                        let _ = Message::ThumbsUp;
+                        // Same path as the heart in the player bar.
+                        return self.update(Message::LikeToggled(None));
                     }
                     Shortcut::Help => self.help_open = !self.help_open,
                 }
             }
             Message::HelpToggled => self.help_open = !self.help_open,
             Message::ErrorDismissed => self.status.error = None,
-            Message::SearchDone(Err(e)) => {
-                self.status.error = Some(format!("search: {e}"));
-            }
             Message::TrackClicked(i) => {
-                if let Some(player) = &self.player
-                    && i < self.results.len()
-                {
-                    player.send(Cmd::PlayQueue(self.results.clone(), i));
+                let Some(track) = self.list.tracks.get(i) else {
+                    return Task::none();
+                };
+                if self.unavailable.contains(&track.video_id) {
+                    self.toast("That track would not play.");
+                    return Task::none();
                 }
+                // The queue is the list in view, starting at the row clicked.
+                let Some(start) = self.list.queue_index(i) else {
+                    return Task::none();
+                };
+                if let Some(player) = &self.player {
+                    player.send(Cmd::PlayQueue(self.list.queue(), start));
+                }
+                self.queue_generation = Some(self.list.generation);
+                self.queue_source = self.list.source();
             }
             Message::Tick => {
+                let mut tasks: Vec<Task<Message>> = Vec::new();
                 if let Some(player) = &self.player {
                     self.status = player.status();
+                }
+                // Something the engine did on its own: show it once.
+                if let Some((seq, notice)) = self.status.notice.clone()
+                    && seq != self.last_notice
+                {
+                    self.last_notice = seq;
+                    match notice {
+                        Notice::Skipped {
+                            video_id,
+                            title,
+                            reason,
+                        } => {
+                            eprintln!("[player] skipped {video_id}: {reason}");
+                            self.unavailable.insert(video_id);
+                            self.toast(format!("Skipped “{title}” — it would not play."));
+                        }
+                    }
+                }
+                // Once the restored track is in (or gave way to another),
+                // there is no pending position left to stand at.
+                if self.pending_resume.as_ref().is_some_and(|(id, _)| {
+                    self.status.current.as_ref().map(|t| &t.video_id) != Some(id)
+                }) {
+                    self.pending_resume = None;
                 }
                 // Visualizer: drain the tap, analyze, smooth with decay so
                 // bars fall gracefully instead of flickering.
@@ -791,26 +1839,143 @@ impl BzvibsApp {
                         }
                     }
                 }
-                // Load lyrics for whatever is playing, once per track.
-                let current = self.status.current.as_ref().map(|t| t.video_id.clone());
-                if let Some(video_id) = current
-                    && self.lyrics.as_ref().map(|l| &l.video_id) != Some(&video_id)
-                    && self.lyrics_loading_for.as_ref() != Some(&video_id)
-                    && let Some(api) = self.api.clone()
+                // Lyrics for whatever is playing, once per track: from the
+                // cache when it has them, otherwise from whichever source
+                // does (timed from the library, the words from YouTube).
+                let now = Instant::now();
+                if let Some(track) = self.status.current.clone()
+                    && self.lyrics.as_ref().map(|l| &l.video_id) != Some(&track.video_id)
+                    && self.lyrics_loading_for.as_ref() != Some(&track.video_id)
                 {
-                    let for_loading = video_id.clone();
-                    self.lyrics_loading_for = Some(video_id.clone());
-                    let for_message = video_id.clone();
-                    return Task::perform(
-                        async move {
-                            api.lyrics_for(&for_loading)
-                                .await
-                                .map(|l| (l.lyrics, l.source))
-                                .map_err(|e| e.to_string())
-                        },
-                        move |r| Message::LyricsLoaded(for_message, r),
-                    );
+                    self.lyrics_loading_for = Some(track.video_id.clone());
+                    self.lyric_line = None;
+                    self.lyric_scroll.reset();
+                    let video_id = track.video_id.clone();
+                    match (
+                        rt_config::lyrics_cache::load_lyrics(&video_id),
+                        self.api.clone(),
+                    ) {
+                        (Some(cached), _) => {
+                            self.lyrics_loading_for = None;
+                            self.lyrics = Some(LyricsState {
+                                video_id,
+                                lyrics: Some(cached),
+                            });
+                        }
+                        (None, Some(api)) => tasks.push(Task::perform(
+                            async move {
+                                let found =
+                                    rt_api::lyrics::find(Some(api), &video_id, &track).await;
+                                (video_id, found)
+                            },
+                            |(video_id, found)| Message::LyricsFound(video_id, found),
+                        )),
+                        (None, None) => {
+                            // Nothing to ask: say so, rather than "loading".
+                            self.lyrics_loading_for = None;
+                            self.lyrics = Some(LyricsState {
+                                video_id,
+                                lyrics: None,
+                            });
+                        }
+                    }
                 }
+                // The line being sung, followed by the pane unless the user
+                // is reading ahead.
+                let sung = self
+                    .lyrics
+                    .as_ref()
+                    .filter(|state| {
+                        Some(&state.video_id) == self.status.current.as_ref().map(|t| &t.video_id)
+                    })
+                    .and_then(|state| state.lyrics.as_ref())
+                    .and_then(|lyrics| {
+                        lyrics.active_line((self.status.position_secs * 1000.0) as i64)
+                    });
+                self.lyric_line = sung;
+                if self.tab == RightTab::Lyrics {
+                    self.lyric_scroll.follow(sung, self.lyric_lines(), now);
+                    if let Some(y) = self.lyric_scroll.step(now) {
+                        tasks.push(Self::scroll_to(LYRICS_SCROLLER, None, Some(y)));
+                    }
+                }
+                // Artwork for the shelves on show, a few pictures at a time.
+                let feed = match self.section {
+                    Section::Home => Some(&self.home),
+                    Section::Explore => Some(&self.explore),
+                    _ => None,
+                };
+                let mut wanted = Vec::new();
+                for shelf in feed
+                    .and_then(|feed| feed.current())
+                    .map(|page| &page.shelves)
+                    .into_iter()
+                    .flatten()
+                {
+                    wanted.extend(shelf.avatar.iter().cloned());
+                    wanted.extend(shelf.items.iter().filter_map(|card| card.artwork.clone()));
+                }
+                for url in self.artwork.take(wanted) {
+                    tasks.push(Task::perform(load_artwork(url), |(url, result)| {
+                        Message::ArtworkArrived(url, result)
+                    }));
+                }
+                // Likes whose taps have settled go to YouTube, one request
+                // each whatever the burst was.
+                for tap in self.like_sync.due(now) {
+                    let Some(client) = self.authed.clone() else {
+                        break;
+                    };
+                    let video_id = tap.track.video_id.clone();
+                    let id = tap.id;
+                    tasks.push(Task::perform(
+                        async move {
+                            (
+                                video_id,
+                                id,
+                                client.set_liked(&tap.track.video_id, tap.liked).await,
+                            )
+                        },
+                        |(video_id, id, result)| Message::LikeSaved(video_id, id, result),
+                    ));
+                }
+                // Page ahead, but only while this list is actually playing:
+                // never let the queue reach the end of the loaded pages. A
+                // list that merely sits there, paused, fetches nothing it
+                // was not asked for.
+                let playing = matches!(
+                    self.status.transport,
+                    rt_player::TransportState::Playing | rt_player::TransportState::Loading(_)
+                );
+                if playing
+                    && self.queue_is_this_list()
+                    && self.status.queue_len > 0
+                    && self.status.queue_index + PAGE_AHEAD_TRACKS >= self.status.queue_len
+                    && let Some(request) = self.list.next_page()
+                {
+                    tasks.push(self.fetch_page(request));
+                }
+                // Session checkpoint: whenever something a reopen should
+                // notice changed, and every few seconds while playing.
+                let signature = self.signature();
+                if !self.probe_launch
+                    && !self.status.queue.is_empty()
+                    && self.checkpoint.due(&signature, now)
+                {
+                    let session = self.session();
+                    self.checkpoint.started(&signature, now);
+                    tasks.push(Task::perform(
+                        async move {
+                            rt_config::session::store_session(&session).map_err(|e| e.to_string())
+                        },
+                        Message::SessionSaved,
+                    ));
+                }
+                self.toasts.retain_mut(|toast| {
+                    toast.ticks_left = toast.ticks_left.saturating_sub(1);
+                    toast.ticks_left > 0
+                });
+                return Task::batch(tasks);
             }
             Message::PlayPressed => {
                 if let Some(p) = &self.player {
@@ -839,13 +2004,7 @@ impl BzvibsApp {
                     p.send(Cmd::SetRepeat(self.repeat.to_player()));
                 }
             }
-            Message::ThumbsUp | Message::ThumbsDown => {}
-            Message::VolumeChanged(v) => {
-                self.volume = v.clamp(0.0, 1.0);
-                if let Some(p) = &self.player {
-                    p.send(Cmd::SetVolume((self.volume * 1000.0) as u32));
-                }
-            }
+            Message::VolumeChanged(v) => self.set_volume(v),
             Message::SeekChanged(f) => {
                 if let Some(p) = &self.player {
                     p.send(Cmd::Seek(f));
@@ -862,6 +2021,12 @@ impl BzvibsApp {
             }
             Message::PrefsTextSizeChanged(s) => {
                 self.prefs.text_size = s;
+                if let Err(e) = rt_config::ui_prefs::store(&self.prefs) {
+                    self.status.error = Some(format!("prefs save: {e}"));
+                }
+            }
+            Message::PrefsAutoResumeChanged(on) => {
+                self.prefs.auto_resume = on;
                 if let Err(e) = rt_config::ui_prefs::store(&self.prefs) {
                     self.status.error = Some(format!("prefs save: {e}"));
                 }
@@ -894,23 +2059,6 @@ impl BzvibsApp {
             }
             Message::EqNameChanged(s) => self.eq.save_name = s,
             Message::EqUserPresetsLoaded(ps) => self.eq.user_presets = ps,
-            Message::LyricsLoaded(video_id, Ok((text, source))) => {
-                self.lyrics_loading_for = None;
-                self.lyrics = Some(LyricsState {
-                    video_id,
-                    lines: text.lines().map(str::to_string).collect(),
-                    source,
-                });
-            }
-            Message::LyricsLoaded(video_id, Err(_e)) => {
-                // Most tracks simply have no lyrics; keep the panel honest.
-                self.lyrics_loading_for = None;
-                self.lyrics = Some(LyricsState {
-                    video_id,
-                    lines: Vec::new(),
-                    source: String::new(),
-                });
-            }
             Message::EqSavePressed => {
                 let name = if self.eq.save_name.trim().is_empty() {
                     "Custom".to_string()
@@ -970,7 +2118,7 @@ impl BzvibsApp {
                 }
             }
             Message::Noop => {}
-        };
+        }
         Task::none()
     }
 
@@ -1006,7 +2154,10 @@ impl BzvibsApp {
             }
             _ => None,
         });
-        iced::Subscription::batch([tick, keys])
+        // The window only closes once the session is saved (the app opts
+        // out of closing on request in `run`).
+        let closes = iced::window::close_requests().map(Message::CloseRequested);
+        iced::Subscription::batch([tick, keys, closes])
     }
 }
 
@@ -1026,6 +2177,9 @@ pub fn run() -> Result {
             // surface the OS hands out on this multi-DPI display set.
             maximized: true,
             resizable: true,
+            // A close request is caught first, so the session is saved with
+            // the track's final position; see Message::CloseRequested.
+            exit_on_close_request: false,
             ..Default::default()
         })
         // Global interface scaling from the text-size setting: text,

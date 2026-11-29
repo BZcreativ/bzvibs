@@ -60,7 +60,9 @@ pub struct LoginBrowser {
 
 impl std::fmt::Debug for LoginBrowser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LoginBrowser").field("profile", &self.profile).finish()
+        f.debug_struct("LoginBrowser")
+            .field("profile", &self.profile)
+            .finish()
     }
 }
 
@@ -79,11 +81,13 @@ fn login_profile_dir() -> Result<PathBuf, String> {
 /// The ProgId of the user's default HTTPS browser, if the registry
 /// offers one. `ChromeHTML…` means Chrome, `MSEdgeHTM…` means Edge.
 fn default_browser_progid() -> Option<String> {
-    use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key = hkcu
-        .open_subkey(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice")
+        .open_subkey(
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+        )
         .ok()?;
     key.get_value::<String, _>("ProgId").ok()
 }
@@ -130,10 +134,10 @@ fn parse_devtools_port(contents: &str) -> Option<(u16, String)> {
 fn wait_for_devtools_port(profile: &Path) -> Option<(u16, String)> {
     let path = profile.join("DevToolsActivePort");
     for _ in 0..100 {
-        if let Ok(contents) = std::fs::read_to_string(&path) {
-            if let Some(found) = parse_devtools_port(&contents) {
-                return Some(found);
-            }
+        if let Ok(contents) = std::fs::read_to_string(&path)
+            && let Some(found) = parse_devtools_port(&contents)
+        {
+            return Some(found);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -259,7 +263,8 @@ type CdpSocket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std:
 /// died — callers treat that as "try again next poll".
 fn send_cdp(ws: &mut CdpSocket, id: u64, method: &str) -> Option<serde_json::Value> {
     let request = serde_json::json!({"id": id, "method": method});
-    ws.send(tungstenite::Message::text(request.to_string())).ok()?;
+    ws.send(tungstenite::Message::text(request.to_string()))
+        .ok()?;
     for _ in 0..16 {
         match ws.read() {
             Ok(tungstenite::Message::Text(text)) => {
@@ -313,7 +318,11 @@ async fn harvest_alive(port: u16) -> bool {
         Ok(c) => c,
         Err(_) => return false,
     };
-    match client.get(format!("http://127.0.0.1:{port}/json/version")).send().await {
+    match client
+        .get(format!("http://127.0.0.1:{port}/json/version"))
+        .send()
+        .await
+    {
         Ok(r) => r.status().is_success(),
         Err(_) => false,
     }
@@ -337,11 +346,11 @@ impl LoginBrowser {
     }
 
     fn kill_stub(&self) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 
@@ -376,12 +385,12 @@ impl LoginBrowser {
                 // few times before declaring the login unfinished.
                 for _ in 0..4 {
                     tokio::time::sleep(Duration::from_millis(700)).await;
-                    if let Ok(bytes) = std::fs::read(cookie_db_path(&self.profile)) {
-                        if cookie_db_has_session(&bytes) {
-                            // Phase 1b passes immediately: the profile
-                            // is already unlocked.
-                            return self.finish_harvest(timeout).await;
-                        }
+                    if let Ok(bytes) = std::fs::read(cookie_db_path(&self.profile))
+                        && cookie_db_has_session(&bytes)
+                    {
+                        // Phase 1b passes immediately: the profile
+                        // is already unlocked.
+                        return self.finish_harvest(timeout).await;
                     }
                 }
                 return Err(
@@ -492,15 +501,12 @@ impl LoginBrowser {
                     "signed in, but the session could not be read in time; try again".to_string(),
                 );
             }
-            match fetch_youtube_cookie(port, &ws_path) {
-                Ok(Some(cookie)) => {
-                    self.cancel();
-                    return Ok(cookie);
-                }
-                // The file scan is a heuristic; the CDP jar is truth.
-                // If the jar disagrees, keep waiting — Chrome may still
-                // be restoring the session.
-                Ok(None) | Err(_) => {}
+            // The file scan is a heuristic; the CDP jar is truth. If the
+            // jar disagrees (no session yet, or the read failed), keep
+            // waiting — Chrome may still be restoring the session.
+            if let Ok(Some(cookie)) = fetch_youtube_cookie(port, &ws_path) {
+                self.cancel();
+                return Ok(cookie);
             }
             tokio::time::sleep(Duration::from_millis(1000)).await;
         }
@@ -514,7 +520,10 @@ mod tests {
     #[test]
     fn devtools_port_file_parses_port_and_ws_path() {
         let parsed = parse_devtools_port("9222\n/devtools/browser/abc-123\n");
-        assert_eq!(parsed, Some((9222, "/devtools/browser/abc-123".to_string())));
+        assert_eq!(
+            parsed,
+            Some((9222, "/devtools/browser/abc-123".to_string()))
+        );
         assert_eq!(parse_devtools_port(""), None);
         assert_eq!(parse_devtools_port("not-a-port\n/x"), None);
     }
@@ -572,4 +581,3 @@ mod tests {
         let _ = profile_locked; // keep the impure wrapper linked
     }
 }
-

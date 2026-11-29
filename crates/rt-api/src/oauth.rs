@@ -225,7 +225,7 @@ const SESSION_COOKIES: [&str; 15] = [
 
 /// True when the cookie name participates in the music session.
 fn is_session_cookie(name: &str) -> bool {
-    SESSION_COOKIES.iter().any(|keep| *keep == name)
+    SESSION_COOKIES.contains(&name)
 }
 
 /// Trim a raw cookie header down to the session cookies. Used both for
@@ -353,8 +353,9 @@ impl AuthedClient {
             "that cookie has SAPISID= but no value for it — copy the whole header again."
                 .to_string()
         })?;
-        let client_version =
-            live_client_version().await.unwrap_or_else(|| FALLBACK_CLIENT_VERSION.to_string());
+        let client_version = live_client_version()
+            .await
+            .unwrap_or_else(|| FALLBACK_CLIENT_VERSION.to_string());
         // Field names are the private BrowserToken fields; the derived
         // Deserialize constructs it exactly as from_str would have.
         let token_json = serde_json::json!({
@@ -412,7 +413,10 @@ impl AuthedClient {
             vec![
                 (
                     "history",
-                    c.get_history().await.map(|v| v.len()).map_err(|e| e.to_string()),
+                    c.get_history()
+                        .await
+                        .map(|v| v.len())
+                        .map_err(|e| e.to_string()),
                 ),
                 (
                     "library_artists",
@@ -423,7 +427,10 @@ impl AuthedClient {
                 ),
                 (
                     "library_songs",
-                    c.get_library_songs().await.map(|v| v.len()).map_err(|e| e.to_string()),
+                    c.get_library_songs()
+                        .await
+                        .map(|v| v.len())
+                        .map_err(|e| e.to_string()),
                 ),
             ]
         }
@@ -442,41 +449,10 @@ impl AuthedClient {
         Ok(lists.into_iter().map(PlaylistBrief::from).collect())
     }
 
-    /// Tracks of one playlist, mapped to the owned Track model. Non-song
-    /// entries (videos) map with their channel as the artist.
+    /// First page of a playlist's tracks, mapped to the owned Track model.
+    /// Later pages come from [`AuthedClient::playlist_page`].
     pub async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<crate::Track>, String> {
-        let id = crate::PlaylistID::from_raw(playlist_id.to_string());
-        let items = match self {
-            AuthedClient::Browser(c) => {
-                c.get_playlist_tracks(id).await.map_err(|e| e.to_string())?
-            }
-            AuthedClient::OAuth(c) => c.get_playlist_tracks(id).await.map_err(|e| e.to_string())?,
-        };
-        Ok(items
-            .into_iter()
-            .filter_map(|item| match item {
-                ytmapi_rs::parse::PlaylistItem::Song(s) => Some(crate::Track {
-                    video_id: s.video_id.get_raw().to_string(),
-                    title: s.title,
-                    artist: s
-                        .artists
-                        .iter()
-                        .map(|a| a.name.clone())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    album: Some(s.album.name),
-                    duration: s.duration,
-                }),
-                ytmapi_rs::parse::PlaylistItem::Video(v) => Some(crate::Track {
-                    video_id: v.video_id.get_raw().to_string(),
-                    title: v.title,
-                    artist: v.channel_name,
-                    album: None,
-                    duration: v.duration,
-                }),
-                _ => None,
-            })
-            .collect())
+        Ok(self.playlist_page(playlist_id, None).await?.tracks)
     }
 
     /// Create a private playlist on the signed-in account. Returns its id.
@@ -524,7 +500,9 @@ fn cookie_file() -> Option<std::path::PathBuf> {
 pub fn store_browser_cookie(cookie: &str) -> Result<(), StoreError> {
     let trimmed = trim_to_session_cookies(cookie);
     if trimmed.is_empty() {
-        return Err(StoreError::Custom("no session cookies in header".to_string()));
+        return Err(StoreError::Custom(
+            "no session cookies in header".to_string(),
+        ));
     }
     match keyring::Entry::new(KEYRING_SERVICE, KEYRING_COOKIE)
         .and_then(|entry| entry.set_password(&trimmed))
@@ -540,7 +518,10 @@ pub fn store_browser_cookie(cookie: &str) -> Result<(), StoreError> {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&path, &trimmed)?;
-            eprintln!("[auth] credential store refused the cookie ({e}); using {path_display}", path_display = path.display());
+            eprintln!(
+                "[auth] credential store refused the cookie ({e}); using {path_display}",
+                path_display = path.display()
+            );
             Ok(())
         }
     }
@@ -762,7 +743,11 @@ mod tests {
             }))
             .expect("field names still match BrowserToken");
         use ytmapi_rs::auth::AuthToken as _;
-        let headers: Vec<_> = token.headers().expect("headers build").into_iter().collect();
+        let headers: Vec<_> = token
+            .headers()
+            .expect("headers build")
+            .into_iter()
+            .collect();
         let (_, cookie) = headers
             .iter()
             .find(|(k, _)| *k == "Cookie")

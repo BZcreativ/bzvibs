@@ -185,3 +185,125 @@ Ordered per the operator's brief; PR-13 landed, the rest queued.
 - Fetch panic on 3xx: FIXED. `error_for_status()` treats redirects as Ok, so the `unreachable!()` arm fired; now returns FetchError::Status.
 - Sign-in feedback: errors now render as a global banner in every section (they were only shown inside the Home stage), print to stderr, and Google's OAuth JSON is humanized. With a deliberately invalid client the probe reports: "The OAuth client was not found. Check that RT_OAUTH_ID and RT_OAUTH_SECRET belong to an OAuth client of type 'TVs and Limited Input Devices'."
 - Video mode: the pill is now visibly disabled with an explanatory caption rather than a dead click. Implemented milestone remains open.
+
+## Iteration 3 (2026-11-27): liked music, like sync, session memory
+
+Source: an engineering specification written against the official YouTube Data API v3 (quota units, `videos.rate`, OAuth write scope). bzvibs talks to InnerTube through `ytmapi-rs` 0.3.4 instead, so the spec was mapped onto what this client can do rather than transcribed:
+
+| The spec says | bzvibs does | Why |
+| --- | --- | --- |
+| Page the `LL` playlist, or `videos.list` with `myRating=like` | Page the "Liked Music" auto playlist (browse `VLLM`) with ytmapi's playlist parser | The music client is not served YouTube's own list: `LL` answers 400 "invalid argument" and `VLLL` comes back with no list (live, 2026-11-27). The auto playlist holds the same liked videos — 2,043 on the operator's account, 100 per page. |
+| "Music only" = `categoryId` 10 or topic channels | A client-side filter on YouTube's own `musicVideoType`: a track is a `Song` or a `Video` | Both views read the same loaded pages, so the toggle costs no request and nothing is hidden for good. |
+| `videos.rate` (50 quota units), debounce, like state from a cache | `AuthedClient::set_liked` (ytmapi `rate_song`); a 400 ms debounce, one request per burst of taps; hearts read a liked-id cache (`liked-ids.json`) | InnerTube has no quota units, but the hygiene rules hold all the same: nothing asks per track, and a burst of taps is one write. |
+| `localStorage` / IndexedDB / SQLite session | One JSON file, `%APPDATA%\bzvibs\session.json`, written to a temp file and renamed over | |
+
+### PR-17 — liked music, paged
+
+- [x] **The one change:** "Liked music" is pinned at the top of the signed-in sidebar (and first on the Library stage), whatever the library listing calls it. It pages: 100 rows per request, the next page on "Load more", on scrolling near the end, or by itself when playback gets within five tracks of the end of the loaded pages — and only while the list is playing.
+- [x] **The continuation token is owned data.** ytmapi's `stream()` borrows the client, so it cannot page on demand; `rt-api/src/library.rs` issues the continuation `browse` itself and reads the page with ytmapi's own parser. A page carries the generation of the list it was asked for, so one that arrives after the user moved on is dropped.
+- [x] **Unit box:** sanitized fixtures under `crates/rt-api/tests/fixtures/` — captured from live responses, trimmed to a few rows, every title, artist, id and token replaced (a leak check lists what survives: constants, `LM`, durations). 6 tests in `rt-api`, 9 on the list model in `rt-ui` (stale pages, token chaining, a track in two pages, the songs-only view, a like moving a row to the top).
+- [x] **Live box:** `probe liked` — three pages of 100 through the product path, each on the token the last returned, ~1 s per page. Rows YouTube has greyed out or titled "Song deleted" never reach a page: ytmapi drops them, so the list cannot stall on them.
+- [x] **GUI:** the pinned entry and the list with filled hearts, seen live in the window.
+
+### PR-18 — like sync
+
+- [x] **The one change:** the heart in the player bar, the heart on every row, and `L` flip a like. The heart changes at once; the liked list on show takes the edit at once (a fresh like goes to the top, as YouTube files it); if that list is the playing queue, the queue takes it too without cutting the current track.
+- [x] **State as a tested machine** (`rt-ui/src/likes.rs`): taps are debounced 400 ms so a burst costs one request carrying the final state; an answer for a superseded tap changes nothing; a refused request hands the tap back and the flip is undone with a toast.
+- [x] **Unit box:** 8 tests on the machine, 9 on the queue's in-place edit (`TrackQueue::retarget`: appended pages keep their turn, a removed current track plays on in front of its follower, shuffle keeps its order).
+- [ ] **Live box — not run.** The write changes the operator's real YouTube likes, so it was left to them: `bzvibs probe rate <video_id> like` then `unlike` is the headless check (it reads the list back and expects a fresh like at the top). Until then this path is compiled and unit-tested, not proven against the account.
+
+### PR-19 — playback session memory
+
+- [x] **The one change:** closing the app saves where it stood; opening it puts the player bar back with the last track, its queue, shuffle, repeat and volume — paused where it left off, one click away (a position in the track's last five seconds restarts it). Settings has "Resume playback when the app opens" for those who want it to start by itself.
+- [x] **Checkpoints:** written whenever something a reopen should notice changes (track, play or pause, a seek, the queue, the volume) and, while playing, every five seconds as the position steps; at most one a second, never two in flight, and once more on the close request (the app opts out of closing by itself and closes after the write).
+- [x] **Unit box:** the store (round trip, corrupt or missing file, out-of-range values repaired, atomic write leaves no temp file, a legacy file still loads, the liked-id cache) in 11 tests, and the checkpoint policy in 5.
+- [x] **Live box:** `probe restore`, muted — the queue stands paused at **100.0 s**, plays on from **100.2 s** with 0 underruns, takes an edited copy of its list with the current track still playing, and steps over a dead track in **100 ms**. In the window: the bar read `1:40 / 3:33 — paused`; on close, the session's timestamp moved to the second of the close.
+
+### Found on the way
+
+- **Flush handshake race, fixed (`rt-audio/src/output.rs`).** The flush flag was cleared when the audio callback *began* draining the ring. The feeder saw "done" and wrote into a ring still being emptied, and the drain ate the first samples it wrote. The restore probe measured it as **4.8 s skipped on resume** (position 104.8 for a 100.0 s restore); before this change it could nibble the start of any track installed from the prefetch cache. Flushes are now counted: a request and its completion are two numbers, and the feeder waits for the completion (2 tests on the handshake).
+- **Prefetch looks past dead tracks.** It used to prefetch the immediate next track only, so when that one was dead the track after it was never fetched. It now prefetches the next one that can play. A failure whose text says the video is gone (unavailable, private, removed) is remembered so its turn costs no second resolve; anything that may have been the network keeps its chance.
+- **The engine is one `Engine` struct.** "Stand on the current track" was written out three times; restore, pause-during-load and auto-skip all had to touch it, so it is written once.
+- **A new list under shuffle now starts shuffled.** The flag used to carry over while the new queue played in list order.
+- **Five clippy failures that predate this work** (nested `if let`, a single-arm `match`, a manual `contains`) were failing the CI gate under the 1.99 toolchain; fixed in `browser_login.rs` and `oauth.rs`.
+
+### The spec's roadmap, mapped onto this codebase
+
+What each row already has, and what the rest would take. Nothing here is built yet beyond the "has" column.
+
+| Priority | Area | Has after this iteration | What the rest takes |
+| --- | --- | --- | --- |
+| P1 | Queue and playback controls | Shuffle, repeat, and the queue taking edits in place (`Cmd::SyncQueue`, `TrackQueue::retarget`) | Play Next / Add to Queue: two `Cmd`s and an insert on `TrackQueue`; row buttons, which work nested inside a row (the hearts prove it). Drag-to-reorder and speed are new engine surface. |
+| P1 | OS and hardware controls | Nothing | No Media Session on the desktop web stack. Windows needs SMTC through the `windows` crate for lock-screen metadata and artwork, and `RegisterHotKey` for global media keys. |
+| P1 | Resilient playback | Done: a track that will not load is skipped with a toast, five in a row and the queue stops with the reason, the row is dimmed | — |
+| P2 | Playlist management | Creating a playlist | Adding and removing tracks: ytmapi's `add_video_items_to_playlist` and `remove_playlist_items` (the latter needs each row's set-video id, which the list parser drops). |
+| P2 | Local listening history | Nothing | A "recently played" file in `rt-config`, fed from track changes. ytmapi's `get_history` also works if the account's own history is wanted. |
+| P2 | In-library search and filter | Nothing | A filter over the loaded pages and the liked-id cache, all client-side. The spec's 100-per-day search bucket is a Data API limit; searches here are ordinary requests. |
+| P3 | Quality of life | Nothing | Sleep timer and autoplay are engine work; radio continuation exists in `rt-api` (`watch_playlist`) and is unused. |
+
+### Not done, on purpose
+
+- YouTube's own "Liked videos" list is out of reach for this client (above); the "All likes" view is the auto playlist, which on the operator's account held the same 2,043 videos.
+- A restored list cannot page until its playlist or the likes are opened again: the session keeps what was loaded, not a continuation token that may have expired by the next launch.
+
+## Iteration 4 (2026-11-29): Home feed, Explore, timed lyrics
+
+Source: sections 6–9 of the same specification — a personalized Home feed, an Explore view, time-synced lyrics, and their acceptance criteria. Mapped onto InnerTube as before:
+
+| The spec says | bzvibs does | Why |
+| --- | --- | --- |
+| Home feed: mood and activity chips; shelves of mixes, albums, artists and videos, each with a "More" | The `FEmusic_home` page as YouTube Music serves it: a chip strip (11 moods on the operator's account) and shelves with a header, avatar, "More" and `<` `>`; read by `rt-api/src/feed.rs` | `ytmapi-rs` 0.3.4 has no typed reader for these pages, so `rt-api` sends the `browse` requests itself (`browse.rs`) and reads the JSON against fixtures captured from live responses |
+| A chip filters the feed; pressing it again clears the filter | A chip browses the same page with the chip's params; the chip on show, pressed again, returns to the unfiltered feed (`Feed::choose_mood`) | |
+| More shelves load as the page is scrolled | The page's continuation token is followed when the scroller comes within 320 px of the end (`feed_model::near_end`) | A token past its life answers a 1 KB shell with no shelves (measured with a one-hour-old token); that ends the feed rather than looping |
+| Explore: new releases, charts, moods and genres, podcasts | The `FEmusic_explore` page: four tiles, a "New albums and singles" carousel, ranked top songs; Charts, Moods and genres, Podcasts and New releases open as their own pages | |
+| Top songs ranked, with movement; a click plays | Rows carry YouTube's own rank and trend arrows (`musicCustomIndexColumnRenderer`: up, down, unchanged); a click starts the chart as a queue at that row | |
+| Cache Explore for 30–60 minutes | Kept in memory for 30 minutes (`EXPLORE_FRESH_FOR_SECS`), then read again | In memory only — nothing from the feed is written to disk |
+| Time-synced lyrics, the active line highlighted and followed | Timed lines from LRCLIB (`lrclib.net`); the words from YouTube when LRCLIB has none; a cache per video id under `lyrics/` | YouTube's lyrics page carries text without timing for every client tried (35 tracks), so the timing has to come from elsewhere |
+| An offset per track | `−0.5s` / `+0.5s` on the pane's header, kept with the cached lyrics | Community timing is matched to one edit; another upload of the same song can sit a second or two off |
+
+### PR-20 — Home feed
+
+- [x] **The one change:** Home is a scrolling page of shelves. A mood chip narrows it; a card opens what it is (a playlist or album in the list panel, an artist or genre as a feed page), a song or video plays, "More" opens the shelf's own page, and "‹ Back" climbs back down the stack. Each shelf scrolls sideways by its own `<` `>` (85 % of its width, at least 120 px), and the page reads its next shelves as the bottom comes near.
+- [x] **State as tested machines** (`rt-ui/src/feed_model.rs`): a stack of pages per feed, each read stamped with a generation so an answer for a page the user left is dropped; a failed read keeps its page retryable. 10 tests (generation stamping, back, a mood toggled off, paging near the end, the sideways step clamped to the shelf).
+- [x] **Unit box:** 15 tests on the reader in `rt-api/src/feed.rs` over six sanitized fixtures (a shelf's header, avatar and "More"; square, circular and wide cards; the rank and trend of a chart row; a podcast show told from a playlist; the wire shape of a first page and of a continuation), plus the guard's tests for the artwork and lyric hosts and for a host that only ends like an allowed one. The fixtures are live responses trimmed to a few rows with every title, artist, id and token replaced; a leak check lists what survives.
+- [x] **Live box:** `probe feed home|explore|charts|releases|moods|podcasts` prints each page's structure and no titles: Home 3 shelves and 3 more on its continuation, 11 chips; Explore 7 shelves. In the window, signed in: "Listen again" with its avatar, "More" and `<` `>`; square, circular and 16:9 cards with real artwork; the mood strip; the Charts page behind a tile, with "‹ Back". A mood chosen and released and an artist page opened are on the reader's live probes and the model's tests — iced ignores synthetic clicks, so no chip was pressed in the window.
+
+### PR-21 — Explore
+
+- [x] **The one change:** four tiles (New releases, Charts, Moods and genres, Podcasts), a "New albums and singles" carousel with an explicit badge and the release type (Album, Single, EP) in the accent colour, and "Top songs" — four ranked rows per column, paged with `<` `>` and "More". A ranked row plays the chart from that row.
+- [x] **Artwork** (`rt-ui/src/artwork.rs`): fetched a few at a time (at most 6 in flight), decoded and shrunk to 256 px, held for the session; a picture that failed is not asked for again. 5 tests.
+- [x] **GUI:** seen live in the window: the tiles, the carousel with its tags, the ranked list with trend arrows, and the Charts page behind a tile.
+
+### PR-22 — time-synced lyrics
+
+- [x] **The one change:** the Lyrics tab shows the track's lines with the one being sung larger, in full colour and marked; the pane keeps it centred with a 320 ms ease, stands still for 5 s after the user scrolls (a "Sync" pill returns at once), and a click on a line seeks to it. Without timing the words are plain text under an "Unsynced lyrics" badge; with neither, one line saying so.
+- [x] **The clock:** the active line is the last whose time has passed, found by binary search over the engine's position (`Lyrics::active_line`); the pane recomputes it every UI tick.
+- [x] **Unit box:** 15 tests on the source and parser in `rt-api/src/lyrics.rs` (LRC with several stamps on a line, frames instead of cents, word timing, the pick among candidates by duration and title, the lookup against a scan, two lines on one stamp, the line before the first, where a press on a line lands), 11 on the scrolling in `rt-ui/src/lyrics_sync.rs` (centring and clamping, the ease finishing, the hold after a manual scroll, a nudge's sign), 7 on the cache in `rt-config/src/lyrics_cache.rs`.
+- [x] **Live box:** `probe timed "<query>"` through the product path (timed lines found in ~130 ms, ordered, search equals scan); `probe sync <video_id> <artist> <title> <m:ss> [secs]` decodes the stream offline — nothing reaches the device — and sets each stamp against the loudness before and after it. In the window, muted, on one track with 40 timed lines: the bar at 0:14 with the line stamped 13.48 lit, 0:17 with the one at 16.03, 0:30 with 29.88, 1:08 with 66.69 — the last centred after the pane had scrolled.
+
+### Measured against the acceptance criteria
+
+- **Within ±150 ms of the audio.** In three parts, because they fail differently. (1) *Clock to highlight:* the engine refreshes its position every 20 ms and the pane reads it every 50 ms, so a line lights at most 70 ms after the clock passes its stamp, plus the frame. (2) *Clock to stream:* the position is the frames handed to the device less the ones still queued (`crates/rt-player/src/player.rs:250`) — it cannot lead the sound by more than the device's own buffer, which is not measurable from here and is typically tens of milliseconds (more on Bluetooth). (3) *Stream to stamps:* `probe sync`. "Blinding Lights" — six vocal entries land within ~0.2 s of their stamps. "Bohemian Rhapsody" — the entry LRCLIB serves runs 0.7–1.9 s *early* against the upload (its first stamp sits in digital silence, 0.67 s before the first phrase). That is the source's doing, and it is what the nudge is for; the app cannot tell a well-timed entry from a poor one without analysing audio.
+- **Auto-scroll smooth, yields to the user, click seeks.** The following is seen in the window: the pane scrolled and kept the sung line centred. The hold after a manual scroll is covered by the scrolling machine's tests; a press on a line seeks to its stamp as moved by the nudge (tested on the arithmetic, then the engine's existing `Seek`). None of the three could be exercised by hand in this run, since iced ignores synthetic clicks.
+
+### Found on the way
+
+- **A probe launch wrote over the saved session.** `RT_PLAY` starts a track and volume 0; on close that track was stored as the session. A launch with `RT_PLAY` set now never writes or clears it (confirmed by hash before and after three runs).
+- **Blank Explore at launch with a stored sign-in.** The feed waited for the account, and the sign-in handler read only Home. It now reads whichever of Home and Explore is on show.
+- **A drill-down with nothing behind it.** A page opened at launch before its root was read had no "‹ Back" and nothing to go back to. Opening a page now makes sure the root exists, and Back re-reads a root still loading.
+- **Podcast shows filed as playlists.** The card's page type was read from `navigationEndpoint` instead of its `browseEndpoint`; one helper and a regression test.
+- **Every timed candidate rejected.** LRCLIB's durations are floats; the reader took them for integers, refused them all, and every track fell back to plain text. Found by a live probe that kept answering "YouTube, plain".
+- **A fixture leaked an all-caps song title.** The scrubber kept every all-caps string as a constant. All-caps strings are now kept only under non-text keys, and ids are reshaped rather than kept.
+- **The scroll never finished.** The follow restarted its 320 ms move on every tick, so the pane crept instead of arriving. It now leaves a move in progress alone.
+- **A press on a line ignored the nudge.** It sought the raw stamp while the highlight followed the nudged one, so with a +2 s nudge a press landed 2 s before the line lit. A press now seeks to where the line is sung (`Lyrics::starts_at_ms`, tested with and against a nudge and past the start of the track).
+- **Two lines on one stamp could light either.** The lookup searched for the stamp itself, and a binary search answers with any of several equal ones — a duet's pair, for instance. It is now the last line that has started (`partition_point`).
+- **The dump probes named files.** `probe browse`, `raw`, `lyricsraw` and `liked dump` took an output path from the command line and wrote to it — the argument-to-file-path pattern the pre-commit security check refuses, and rightly by habit even though an operator's own probe crosses no boundary. They now write the dump to stdout and everything said about it to stderr, so the shell decides where a dump lands.
+- **A false alarm, recorded so it is not repeated.** A capture seemed to show the highlight seconds behind the clock. The lit row had been matched to the wrong stamp: that entry starts with an ad-lib and an empty line before the first verse, which put every count one low. Read against the cache's own stamps, the lit row was the right one at every bar time. The tooling now settles timing with numbers (`probe sync`), and a capture is only read through a known anchor.
+
+### Not done, or not verified
+
+- **No charts region selector.** YouTube picks the chart from where the request comes from; the form data, params and the tile's own command all read "United Kingdom" whichever way they were sent.
+- **Explore's cache is per session.** Thirty minutes in memory, nothing on disk; the artwork cache is the same (bounded only by six in flight).
+- **The like write is still unexercised against the account** (PR-18), as before.
+- **Doctests do not run on this machine** (rustdoc is unusable under this toolchain); `cargo test --workspace --tests` is the gate — 207 tests, all passing.
+- **InnerTube is an unofficial interface.** The fixtures pin today's page shapes; a change on YouTube's side shows up as empty shelves, not a crash.

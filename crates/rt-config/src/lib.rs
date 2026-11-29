@@ -1,7 +1,10 @@
-//! EQ presets and UI appearance preferences, persisted under the config
-//! dir. The engine consumes plain `[f32; 8]` gains; this crate owns
-//! persistence so the UI never touches files.
+//! EQ presets, UI appearance preferences, the playback session, and the
+//! lyrics cache, persisted under the config dir. The engine consumes plain
+//! `[f32; 8]` gains; this crate owns persistence so the UI never touches
+//! files.
 
+pub mod lyrics_cache;
+pub mod session;
 pub mod ui_prefs;
 
 use rt_audio::BAND_FREQS_HZ;
@@ -22,19 +25,21 @@ pub enum PresetError {
     BadFile { path: PathBuf, reason: String },
 }
 
-/// `%APPDATA%\bzvibs\presets` on Windows, `~/.config/bzvibs/presets`
-/// elsewhere.
-pub fn presets_dir() -> PathBuf {
+/// `%APPDATA%\bzvibs` on Windows, `~/.config/bzvibs` elsewhere: the root
+/// every persisted file lives under.
+pub fn config_dir() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        PathBuf::from(appdata).join("bzvibs").join("presets")
+        PathBuf::from(appdata).join("bzvibs")
     } else if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home)
-            .join(".config")
-            .join("bzvibs")
-            .join("presets")
+        PathBuf::from(home).join(".config").join("bzvibs")
     } else {
-        PathBuf::from(".bzvibs").join("presets")
+        PathBuf::from(".bzvibs")
     }
+}
+
+/// Where the presets live: [`config_dir`] plus `presets`.
+pub fn presets_dir() -> PathBuf {
+    config_dir().join("presets")
 }
 
 pub fn builtin_presets() -> Vec<Preset> {

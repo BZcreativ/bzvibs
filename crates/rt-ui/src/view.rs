@@ -7,12 +7,15 @@
 //! Style rule: closures capture only `p: &'static Palette` (and Copy
 //! booleans), never the app borrow, so widgets stay 'static.
 
+use crate::list::ListKind;
 use crate::theme::{self, Palette};
 use crate::{AuthState, BzvibsApp, Message, RightTab, Section};
 
 use iced::widget::slider::{Handle, HandleShape, Rail};
+use iced::widget::text::Wrapping;
 use iced::widget::{
-    button, column, container, pick_list, row, scrollable, slider, text, text_input,
+    Stack, button, checkbox, column, container, pick_list, row, scrollable, slider, space, text,
+    text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Fill, Length};
 use rt_player::TransportState;
@@ -39,7 +42,7 @@ fn accent_gradient(p: &Palette) -> Background {
     )
 }
 
-fn pill_border(color: Color) -> Border {
+pub(crate) fn pill_border(color: Color) -> Border {
     Border {
         radius: 999.0.into(),
         color,
@@ -55,7 +58,7 @@ fn pill_border(color: Color) -> Border {
 
 const BTN_PAD: [f32; 2] = [6.0, 14.0];
 
-fn text_button(
+pub(crate) fn text_button(
     p: &'static Palette,
     label: String,
     kind: ButtonKind,
@@ -118,7 +121,7 @@ fn text_button(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ButtonKind {
+pub(crate) enum ButtonKind {
     Primary,
     Secondary,
     Ghost,
@@ -220,46 +223,53 @@ fn sidebar(app: &BzvibsApp) -> Element<'static, Message> {
         AuthState::SignedIn { playlists } => {
             auth_col = auth_col.push(text("● Signed in").size(11).color(p.accent));
             let mut list = column![].spacing(4);
-            if playlists.is_empty() {
+            // Liked music is pinned above the playlists, whatever the
+            // library listing calls it (and whether it lists it at all).
+            let liked_active = app.list.is_liked();
+            let liked = button(
+                row![
+                    text("♥")
+                        .size(12)
+                        .color(if liked_active { on_accent(p) } else { p.accent }),
+                    text("Liked music").size(11),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::LikedClicked)
+            .width(Fill)
+            .padding([3, 8])
+            .style(sidebar_row_style(p, liked_active));
+            list = list.push(liked);
+            let owned: Vec<_> = playlists
+                .iter()
+                .filter(|pl| !crate::list::is_liked_playlist(&pl.id))
+                .collect();
+            if owned.is_empty() {
                 // Honest copy: sign-in already verified the session, so
                 // empty really means empty — not "still loading".
                 list = list.push(text("  no playlists yet").size(11).color(p.text_dim));
             }
-            for pl in playlists.iter() {
+            for pl in owned {
                 let id = pl.id.clone();
                 let title = pl.title.clone();
+                let count = pl.track_count.clone();
                 let pl_btn = button(
-                    column![
-                        text(title).size(11).color(p.text),
-                        text(pl.track_count.clone()).size(9).color(p.text_dim),
-                    ]
-                    .spacing(0),
+                    column![text(title).size(11), text(count).size(9).color(p.text_dim),]
+                        .spacing(0),
                 )
                 .on_press(Message::PlaylistClicked(id))
                 .width(Fill)
                 .padding([3, 8])
-                .style(move |_t, status| button::Style {
-                    background: Some(if status == button::Status::Hovered {
-                        Background::Color(palette_of(p).bg_card)
-                    } else {
-                        Background::Color(Color::TRANSPARENT)
-                    }),
-                    border: Border {
-                        radius: 8.0.into(),
-                        ..Border::default()
-                    },
-                    text_color: p.text,
-                    ..button::Style::default()
-                });
+                .style(sidebar_row_style(p, false));
                 list = list.push(pl_btn);
             }
             // The auth column flexes to the sidebar's leftover height so
             // only the playlist rows scroll; "● Signed in" above and
             // Disconnect below stay pinned.
-            auth_col =
-                auth_col
-                    .height(Fill)
-                    .push(scrollable(list).width(Fill).height(Fill));
+            auth_col = auth_col
+                .height(Fill)
+                .push(scrollable(list).width(Fill).height(Fill));
             let disconnect = button(text("Disconnect".to_string()).size(11))
                 .on_press(Message::AuthDisconnectPressed)
                 .padding([4, 10])
@@ -282,19 +292,7 @@ fn sidebar(app: &BzvibsApp) -> Element<'static, Message> {
                 .on_press(Message::MoodSearch(q))
                 .width(Fill)
                 .padding([2, 6])
-                .style(move |_t, status| button::Style {
-                    background: Some(if status == button::Status::Hovered {
-                        Background::Color(palette_of(p).bg_card)
-                    } else {
-                        Background::Color(Color::TRANSPARENT)
-                    }),
-                    border: Border {
-                        radius: 6.0.into(),
-                        ..Border::default()
-                    },
-                    text_color: p.text_dim,
-                    ..button::Style::default()
-                });
+                .style(sidebar_row_style(p, false));
             playlists = playlists.push(b);
         }
     }
@@ -305,6 +303,29 @@ fn sidebar(app: &BzvibsApp) -> Element<'static, Message> {
         .width(Fill)
         .height(Fill)
         .into()
+}
+
+/// A sidebar row: a playlist, a starter mix, or the pinned Liked music entry
+/// when `active` is set.
+fn sidebar_row_style(
+    p: &'static Palette,
+    active: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| button::Style {
+        background: Some(if active {
+            accent_gradient(p)
+        } else if status == button::Status::Hovered {
+            Background::Color(p.bg_card)
+        } else {
+            Background::Color(Color::TRANSPARENT)
+        }),
+        border: Border {
+            radius: 8.0.into(),
+            ..Border::default()
+        },
+        text_color: if active { on_accent(p) } else { p.text },
+        ..button::Style::default()
+    }
 }
 
 /// Resolve a palette back to its &'static slot for move closures.
@@ -390,7 +411,9 @@ fn mode_pills(app: &BzvibsApp) -> Element<'static, Message> {
     .into()
 }
 
-fn visualizer_card(app: &BzvibsApp) -> Element<'static, Message> {
+/// The spectrum ring in a card. `side` is the ring's size in logical
+/// pixels: the ring is drawn to whatever it is given.
+fn visualizer_card(app: &BzvibsApp, side: f32) -> Element<'static, Message> {
     let p = theme::at(app.theme_index);
     let transport = app.status.transport.clone();
     let loading = matches!(transport, TransportState::Loading(_));
@@ -407,7 +430,7 @@ fn visualizer_card(app: &BzvibsApp) -> Element<'static, Message> {
     let ring = crate::visualizer::SpectrumRing::new(app.spectrum.clone(), p, active).view();
 
     let mut inner = column![].spacing(8).align_x(Alignment::Center);
-    if loading {
+    if loading && side > 200.0 {
         inner = inner.push(
             text("bzvibs")
                 .size(20)
@@ -415,14 +438,14 @@ fn visualizer_card(app: &BzvibsApp) -> Element<'static, Message> {
                 .font(iced::Font::MONOSPACE),
         );
     }
-    inner = inner.push(container(ring).width(300).height(300));
-    if !caption.is_empty() {
+    inner = inner.push(container(ring).width(side).height(side));
+    if !caption.is_empty() && side > 200.0 {
         inner = inner.push(text(caption).size(11).color(p.text_dim));
     }
 
     container(inner)
-        .width(340)
-        .height(360)
+        .width(side + 40.0)
+        .height(side + 40.0)
         .align_x(iced::alignment::Horizontal::Center)
         .align_y(iced::alignment::Vertical::Center)
         .style(move |_t| container::Style {
@@ -512,100 +535,85 @@ fn settings_stage(app: &BzvibsApp) -> Element<'static, Message> {
     ]
     .spacing(8);
 
-    column![heading, appearance, typography]
+    let checked = |status: checkbox::Status| {
+        matches!(
+            status,
+            checkbox::Status::Active { is_checked: true }
+                | checkbox::Status::Hovered { is_checked: true }
+        )
+    };
+    // Playback: whether the restored session starts by itself.
+    let playback = column![
+        text("Playback").size(15).color(p.text),
+        checkbox(app.prefs.auto_resume)
+            .label("Resume playback when the app opens")
+            .on_toggle(Message::PrefsAutoResumeChanged)
+            .spacing(8)
+            .text_size(13)
+            .style(move |_theme, status| checkbox::Style {
+                background: Background::Color(if checked(status) {
+                    p.accent
+                } else {
+                    p.bg_card
+                }),
+                icon_color: on_accent(p),
+                border: Border {
+                    radius: 4.0.into(),
+                    color: p.bg_card_active,
+                    width: 1.0,
+                },
+                text_color: Some(p.text),
+            }),
+        text("Either way the last track and its queue come back. Off leaves them paused where you left, one click away; on starts playing by itself.")
+            .size(10)
+            .color(p.text_dim),
+    ]
+    .spacing(8);
+
+    column![heading, appearance, typography, playback]
         .spacing(18)
         .padding(24)
         .width(Fill)
         .into()
 }
 
-// ---------- explore and library stages ----------
-
-fn tile(p: &'static Palette, label: String, msg: Message) -> button::Button<'static, Message> {
-    button(text(label).size(14))
-        .on_press(msg)
-        .width(Length::Fixed(170.0))
-        .height(Length::Fixed(80.0))
-        .style(move |_t, status| button::Style {
-            background: Some(if status == button::Status::Hovered {
-                Background::Color(p.bg_card_active)
-            } else {
-                Background::Color(p.bg_card)
-            }),
-            border: Border {
-                radius: 14.0.into(),
-                color: p.bg_card_active,
-                width: 1.0,
-            },
-            text_color: p.text,
-            ..button::Style::default()
-        })
-}
-
-fn explore_stage(app: &BzvibsApp) -> Element<'static, Message> {
-    let p = theme::at(app.theme_index);
-    let mut grid = column![].spacing(10);
-    for chunk in crate::MOODS.chunks(3) {
-        let mut r = row![].spacing(10);
-        for (label, query) in chunk {
-            r = r.push(tile(
-                p,
-                label.to_string(),
-                Message::MoodSearch(query.to_string()),
-            ));
-        }
-        grid = grid.push(r);
-    }
-    column![
-        text("Explore").size(24).color(p.text),
-        text("Pick a mood: each tile runs a real search and fills the queue.")
-            .size(11)
-            .color(p.text_dim),
-        grid,
-    ]
-    .spacing(14)
-    .padding(24)
-    .into()
-}
+// ---------- library stage ----------
 
 fn library_stage(app: &BzvibsApp) -> Element<'static, Message> {
     let p = theme::at(app.theme_index);
     match &app.auth {
         AuthState::SignedIn { playlists } => {
             let mut list = column![].spacing(6);
-            if playlists.is_empty() {
-                list = list.push(text("loading playlists…").size(12).color(p.text_dim));
+            // Liked music first, pinned. The listing may name the liked
+            // playlist too, so that entry is skipped here.
+            list = list.push(library_row(
+                p,
+                "Liked music".to_string(),
+                "every video you liked, songs and videos alike".to_string(),
+                Message::LikedClicked,
+                app.list.is_liked(),
+            ));
+            let owned: Vec<_> = playlists
+                .iter()
+                .filter(|pl| !crate::list::is_liked_playlist(&pl.id))
+                .collect();
+            if owned.is_empty() {
+                list = list.push(text("no playlists yet").size(12).color(p.text_dim));
             }
-            for pl in playlists {
-                list = list.push(
-                    button(
-                        row![
-                            text(pl.title.clone()).size(13).color(p.text),
-                            text(pl.track_count.clone()).size(10).color(p.text_dim),
-                        ]
-                        .spacing(10),
-                    )
-                    .on_press(Message::PlaylistClicked(pl.id.clone()))
-                    .width(Fill)
-                    .padding([8, 12])
-                    .style(move |_t, status| button::Style {
-                        background: Some(if status == button::Status::Hovered {
-                            Background::Color(palette_of(p).bg_card_active)
-                        } else {
-                            Background::Color(palette_of(p).bg_card)
-                        }),
-                        border: Border {
-                            radius: 10.0.into(),
-                            ..Border::default()
-                        },
-                        text_color: p.text,
-                        ..button::Style::default()
-                    }),
-                );
+            for pl in owned {
+                list = list.push(library_row(
+                    p,
+                    pl.title.clone(),
+                    pl.track_count.clone(),
+                    Message::PlaylistClicked(pl.id.clone()),
+                    false,
+                ));
             }
             column![
                 text("Library").size(24).color(p.text),
-                text("Your saved playlists").size(11).color(p.text_dim),
+                text("Your liked music and saved playlists")
+                    .size(11)
+                    .color(p.text_dim),
                 scrollable(list).height(Fill),
             ]
             .spacing(14)
@@ -639,6 +647,45 @@ fn library_stage(app: &BzvibsApp) -> Element<'static, Message> {
     }
 }
 
+/// One wide row on the Library stage: a playlist, or the pinned Liked music
+/// entry when `active` is set.
+fn library_row(
+    p: &'static Palette,
+    title: String,
+    detail: String,
+    msg: Message,
+    active: bool,
+) -> Element<'static, Message> {
+    button(
+        row![
+            text(title).size(13),
+            text(detail)
+                .size(10)
+                .color(if active { on_accent(p) } else { p.text_dim }),
+        ]
+        .spacing(10),
+    )
+    .on_press(msg)
+    .width(Fill)
+    .padding([8, 12])
+    .style(move |_t, status| button::Style {
+        background: Some(if active {
+            Background::Color(p.accent)
+        } else if status == button::Status::Hovered {
+            Background::Color(p.bg_card_active)
+        } else {
+            Background::Color(p.bg_card)
+        }),
+        border: Border {
+            radius: 10.0.into(),
+            ..Border::default()
+        },
+        text_color: if active { on_accent(p) } else { p.text },
+        ..button::Style::default()
+    })
+    .into()
+}
+
 /// The one sign-in flow a user should ever need: click, a browser window
 /// opens on music.youtube.com, sign into Google there like on any
 /// website, and the app harvests the session and connects by itself.
@@ -656,7 +703,10 @@ fn google_login_card(app: &BzvibsApp) -> Element<'static, Message> {
         .color(p.accent)
         .into()
     } else if app.auth_loading {
-        text("Opening the sign-in window…").size(12).color(p.text_dim).into()
+        text("Opening the sign-in window…")
+            .size(12)
+            .color(p.text_dim)
+            .into()
     } else {
         text(
             "Click below: your browser opens, you sign in with your Google \
@@ -953,16 +1003,16 @@ fn new_playlist_dialog(app: &BzvibsApp) -> Element<'static, Message> {
         .into()
 }
 
-fn stage_inner(app: &BzvibsApp) -> Element<'static, Message> {
+/// Home: what is playing, in a band at the top, and the feed under it —
+/// shelves that scroll sideways, more of them as the end comes near.
+fn home_stage(app: &BzvibsApp) -> Element<'static, Message> {
     let p = theme::at(app.theme_index);
-    let mut col = column![mode_pills(app), visualizer_card(app)]
-        .spacing(14)
-        .padding(16)
-        .align_x(Alignment::Center)
-        .width(Fill);
-
+    let mut now_playing = column![mode_pills(app)]
+        .spacing(10)
+        .padding([8, 20])
+        .align_x(Alignment::Center);
     if let Some(track) = &app.status.current {
-        col = col.push(
+        now_playing = now_playing.push(
             column![
                 text(track.title.clone()).size(15).color(p.text),
                 text(track.artist.clone()).size(12).color(p.text_dim),
@@ -972,9 +1022,17 @@ fn stage_inner(app: &BzvibsApp) -> Element<'static, Message> {
         );
     }
     if let Some(err) = &app.status.error {
-        col = col.push(text(format!("error: {err}")).size(11).color(p.accent));
+        now_playing = now_playing.push(text(format!("error: {err}")).size(11).color(p.accent));
     }
-    col.into()
+    let band = row![visualizer_card(app, 120.0), now_playing]
+        .spacing(20)
+        .padding([8, 20])
+        .align_y(Alignment::Center);
+    column![band, crate::feed_view::feed_stage(app, Section::Home)]
+        .width(Fill)
+        .height(Fill)
+        .spacing(4)
+        .into()
 }
 
 /// Section dispatch plus the overlays: sign-in cards, New playlist dialog,
@@ -986,9 +1044,9 @@ fn stage(app: &BzvibsApp) -> Element<'static, Message> {
     let base = match app.section {
         Section::Equalizer => eq_stage(app),
         Section::Settings => settings_stage(app),
-        Section::Explore => explore_stage(app),
+        Section::Explore => crate::feed_view::feed_stage(app, Section::Explore),
         Section::Library => library_stage(app),
-        Section::Home => stage_inner(app),
+        Section::Home => home_stage(app),
     };
     let mut page = column![base].spacing(8);
     if app.auth_open {
@@ -1226,46 +1284,167 @@ fn chips_with(p: &'static Palette, selected: usize) -> Element<'static, Message>
     chips.into()
 }
 
-fn queue_row(app: &BzvibsApp, i: usize) -> Element<'static, Message> {
+/// One row of the list: number, title and artist, length, and a heart. The
+/// heart is a button of its own inside the row (iced hands a press to the
+/// innermost button), so a like never starts the track. A track the engine
+/// could not load stays listed but is dimmed and will not start.
+fn list_row(app: &BzvibsApp, i: usize) -> Element<'static, Message> {
     let p = theme::at(app.theme_index);
-    let t = &app.results[i];
-    let active = app
-        .status
-        .current
-        .as_ref()
-        .map(|c| c.video_id == t.video_id)
-        .unwrap_or(false);
+    let t = &app.list.tracks[i];
+    let playing = app.queue_is_this_list()
+        && app
+            .status
+            .current
+            .as_ref()
+            .is_some_and(|c| c.video_id == t.video_id);
+    let liked = app.liked_shown(&t.video_id);
+    let unavailable = app.unavailable.contains(&t.video_id);
+    let title = t.title.clone();
+    let artist = t.artist.clone();
+    // Numbered by place in the queue, so a filtered list still counts 1, 2, 3.
+    let number = app.list.queue_index(i).unwrap_or(i) + 1;
+    let length = if unavailable {
+        "unavailable".to_string()
+    } else {
+        t.duration.clone()
+    };
+    let heart = heart_button(p, liked, Message::LikeToggled(Some(i)));
+
+    // Two lines of room for the title and one for the artist, whatever their
+    // length: the length and the heart keep their place at the row's end.
     let row_content = row![
-        text(format!("{}.", i + 1)).size(11).color(p.text_dim),
+        text(format!("{number}.")).size(11).color(p.text_dim),
         column![
-            text(t.title.clone()).size(12).color(p.text),
-            text(t.artist.clone()).size(10).color(p.text_dim),
+            crate::feed_view::clipped(
+                title,
+                12.0,
+                if unavailable { p.text_dim } else { p.text },
+                34.0,
+            ),
+            crate::feed_view::clipped(artist, 10.0, p.text_dim, 16.0),
         ]
+        .width(Fill)
         .spacing(1),
-        text(t.duration.clone()).size(11).color(p.text_dim),
+        text(length).size(11).color(p.text_dim),
+        heart,
     ]
     .spacing(10)
     .align_y(Alignment::Center);
 
     button(row_content)
-        .on_press(Message::TrackClicked(i))
+        .on_press_maybe((!unavailable).then_some(Message::TrackClicked(i)))
         .width(Fill)
         .padding([8, 10])
         .style(move |_t, _s| button::Style {
-            background: Some(if active {
+            background: Some(if playing {
                 Background::Color(p.bg_card_active)
             } else {
                 Background::Color(Color::TRANSPARENT)
             }),
             border: Border {
                 radius: 10.0.into(),
-                color: if active { p.accent } else { Color::TRANSPARENT },
-                width: if active { 1.0 } else { 0.0 },
+                color: if playing {
+                    p.accent
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if playing { 1.0 } else { 0.0 },
             },
             text_color: p.text,
             ..button::Style::default()
         })
         .into()
+}
+
+/// A small heart that shows (and flips) a track's like state.
+fn heart_button(
+    p: &'static Palette,
+    liked: bool,
+    msg: Message,
+) -> button::Button<'static, Message> {
+    button(text(if liked { "♥" } else { "♡" }).size(13))
+        .on_press(msg)
+        .padding([2, 6])
+        .style(move |_t, _s| button::Style {
+            background: Some(Background::Color(Color::TRANSPARENT)),
+            border: Border::default(),
+            text_color: if liked { p.accent } else { p.text_dim },
+            ..button::Style::default()
+        })
+}
+
+/// The list's name, and on the liked list the choice between songs only and
+/// every liked video. Both views read the same loaded pages, so switching
+/// costs no request.
+fn list_header(app: &BzvibsApp) -> Element<'static, Message> {
+    let p = theme::at(app.theme_index);
+    let caption = text(app.list.caption())
+        .size(11)
+        .color(p.text_dim)
+        .wrapping(Wrapping::None);
+    if !app.list.is_liked() {
+        return caption.into();
+    }
+    let songs_only = app.list.songs_only;
+    row![
+        caption,
+        space::horizontal().width(Length::Fill),
+        filter_chip(p, "Songs".to_string(), songs_only, true),
+        filter_chip(p, "All likes".to_string(), !songs_only, false),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// A pill that neither wraps nor shrinks: a label broken over two lines
+/// reads as two controls.
+fn filter_chip(
+    p: &'static Palette,
+    label: String,
+    active: bool,
+    songs_only: bool,
+) -> Element<'static, Message> {
+    button(
+        text(label)
+            .size(10)
+            .wrapping(Wrapping::None)
+            .width(Length::Shrink),
+    )
+    .on_press(Message::LikedSongsOnlyToggled(songs_only))
+    .padding([3, 10])
+    .style(move |_t, _s| button::Style {
+        background: Some(if active {
+            Background::Color(p.accent)
+        } else {
+            Background::Color(p.bg_card)
+        }),
+        border: pill_border(p.bg_card_active),
+        text_color: if active { on_accent(p) } else { p.text_dim },
+        ..button::Style::default()
+    })
+    .into()
+}
+
+/// The end of a list: the next page loading, waiting to be asked for, or
+/// simply the end.
+fn list_footer(app: &BzvibsApp) -> Element<'static, Message> {
+    let p = theme::at(app.theme_index);
+    if app.list.loading {
+        text("Loading more…").size(11).color(p.text_dim).into()
+    } else if app.list.more.is_some() {
+        container(text_button(
+            p,
+            "Load more".into(),
+            ButtonKind::Ghost,
+            true,
+            Message::LoadMorePressed,
+        ))
+        .padding([6, 0])
+        .into()
+    } else {
+        row![].height(0).into()
+    }
 }
 
 fn right_panel(app: &BzvibsApp) -> Element<'static, Message> {
@@ -1299,48 +1478,46 @@ fn right_panel(app: &BzvibsApp) -> Element<'static, Message> {
     let mut body = column![].spacing(8);
     match app.tab {
         RightTab::UpNext => {
-            body = body.push(chips_with(p, app.active_chip));
-            if app.results.is_empty() {
-                body = body.push(text("Queue is empty").size(12).color(p.text_dim));
+            // The mood chips start searches, so they only belong above a
+            // list that is one; over a playlist they would replace it.
+            if matches!(app.list.kind, None | Some(ListKind::Search { .. })) {
+                body = body.push(chips_with(p, app.active_chip));
+            }
+            body = body.push(list_header(app));
+            if app.list.tracks.is_empty() {
+                let empty = if app.list.loading {
+                    "Loading…"
+                } else {
+                    "Queue is empty"
+                };
+                body = body.push(text(empty).size(12).color(p.text_dim));
             } else {
-                let rows = app
-                    .results
+                let mut rows = column![].spacing(2);
+                let shown = app
+                    .list
+                    .tracks
                     .iter()
                     .enumerate()
-                    .map(|(i, _)| queue_row(app, i));
-                body = body.push(scrollable(column(rows).spacing(2)).height(Fill));
-            }
-        }
-        RightTab::Lyrics => match &app.lyrics {
-            Some(l) if !l.lines.is_empty() => {
-                let mut col = column![].spacing(4);
-                for line in &l.lines {
-                    col = col.push(text(line.clone()).size(12).color(p.text));
+                    .filter(|(_, t)| app.list.is_shown(t));
+                for (i, _) in shown {
+                    rows = rows.push(list_row(app, i));
                 }
-                body = body.push(scrollable(col).height(Fill));
-                if !l.source.is_empty() {
-                    body = body.push(
-                        text(format!("from {}", l.source))
-                            .size(10)
-                            .color(p.text_dim),
-                    );
-                }
-            }
-            Some(_) => {
-                body = body.push(text("No lyrics for this track").size(12).color(p.text_dim));
-            }
-            None => {
+                rows = rows.push(list_footer(app));
                 body = body.push(
-                    text(if app.status.current.is_some() {
-                        "Loading lyrics…"
-                    } else {
-                        "Play something to see lyrics"
-                    })
-                    .size(12)
-                    .color(p.text_dim),
+                    scrollable(rows)
+                        .height(Fill)
+                        // Near the end of the list, the next page loads.
+                        .on_scroll(|viewport| Message::ListScrolled {
+                            offset_y: viewport.absolute_offset().y,
+                            viewport: viewport.bounds().height,
+                            content: viewport.content_bounds().height,
+                        }),
                 );
             }
-        },
+        }
+        RightTab::Lyrics => {
+            body = body.push(crate::lyrics_view::lyrics_pane(app));
+        }
         RightTab::Related => {
             body = body.push(text("Nothing related yet").size(12).color(p.text_dim));
         }
@@ -1430,6 +1607,14 @@ fn playback_bar(app: &BzvibsApp) -> Element<'static, Message> {
         0.0
     };
 
+    // The heart shows the current track's like state, unconfirmed taps
+    // included, and flips it.
+    let liked = app
+        .status
+        .current
+        .as_ref()
+        .is_some_and(|t| app.liked_shown(&t.video_id));
+
     row![
         round_button(p, "⏮".to_string(), false, Message::PrevPressed),
         round_button(p, play_label, true, Message::PlayPressed),
@@ -1444,7 +1629,7 @@ fn playback_bar(app: &BzvibsApp) -> Element<'static, Message> {
         round_button(p, "⤨".to_string(), false, Message::ShuffleToggled),
         round_button(p, "↻".to_string(), false, Message::RepeatCycled),
         text(format!("{:?}", app.repeat)).size(9).color(p.text_dim),
-        round_button(p, "♡".to_string(), false, Message::ThumbsUp),
+        heart_button(p, liked, Message::LikeToggled(None)),
         accent_slider(p, 0.0..=1.0, app.volume, Message::VolumeChanged),
     ]
     .spacing(8)
@@ -1518,12 +1703,50 @@ pub fn view(app: &BzvibsApp) -> Element<'static, Message> {
         .width(Fill)
         .height(Fill);
 
-    container(page)
-        .width(Fill)
-        .height(Fill)
-        .style(move |_t| container::Style {
-            background: Some(bg.into()),
-            ..container::Style::default()
-        })
-        .into()
+    // Toasts sit over the bottom-right corner, above the playback bar, and
+    // leave on their own. They take no input, so the page underneath still
+    // gets every click.
+    let mut notes = column![].spacing(6);
+    for toast in &app.toasts {
+        notes = notes.push(
+            container(text(toast.text.clone()).size(12).color(p.text))
+                .padding([8, 14])
+                .max_width(420)
+                .style(move |_t| container::Style {
+                    background: Some(Background::Color(p.bg_card_active)),
+                    border: Border {
+                        radius: 10.0.into(),
+                        color: p.accent,
+                        width: 1.0,
+                    },
+                    ..container::Style::default()
+                }),
+        );
+    }
+    let toasts: Element<'static, Message> = if app.toasts.is_empty() {
+        row![].into()
+    } else {
+        container(notes)
+            .width(Fill)
+            .height(Fill)
+            .padding(16)
+            .align_x(iced::alignment::Horizontal::Right)
+            .align_y(iced::alignment::Vertical::Bottom)
+            .into()
+    };
+
+    container(
+        Stack::new()
+            .width(Fill)
+            .height(Fill)
+            .push(page)
+            .push(toasts),
+    )
+    .width(Fill)
+    .height(Fill)
+    .style(move |_t| container::Style {
+        background: Some(bg.into()),
+        ..container::Style::default()
+    })
+    .into()
 }

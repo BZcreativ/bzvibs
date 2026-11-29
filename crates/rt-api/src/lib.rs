@@ -1,13 +1,24 @@
 //! InnerTube client for YouTube Music. Wraps `ytmapi-rs` with the bootstrap
 //! workaround, an owned domain model, and the shared URL guard.
 
+pub mod browse;
 pub mod browser_login;
+pub mod feed;
 pub mod guard;
+pub mod http;
+pub mod library;
+pub mod lyrics;
 pub mod model;
 pub mod oauth;
 
+pub use feed::{
+    Action, Card, CardKind, Chip, Destination, Layout, More, Page, Rank, Reader, Shape, Shelf,
+    Target, Trend,
+};
 pub use guard::{GuardError, guard};
-pub use model::Track;
+pub use http::HttpError;
+pub use lyrics::{LyricLine, Lyrics};
+pub use model::{Track, TrackKind, TrackPage};
 pub use oauth::{
     AuthedClient, PlaylistBrief, SignInSession, begin_sign_in, clear_browser_cookie, clear_token,
     credentials_from_env, extract_cookie, load_browser_cookie, load_token, needs_client_setup,
@@ -15,7 +26,7 @@ pub use oauth::{
     validate_cookie,
 };
 pub use ytmapi_rs::common::{LyricsID, PlaylistID, VideoID, YoutubeID};
-pub use ytmapi_rs::parse::{Lyrics, PlaylistItem, WatchPlaylistTrack};
+pub use ytmapi_rs::parse::{PlaylistItem, WatchPlaylistTrack};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -25,6 +36,9 @@ pub enum ApiError {
     Guard(#[from] GuardError),
     #[error("bootstrap token deserialization: {0}")]
     Bootstrap(#[from] serde_json::Error),
+    /// A page this crate reads itself did not have the shape it expects.
+    #[error("{0}")]
+    Other(String),
 }
 
 /// A fixed bootstrap token. `YtMusic::new_unauthenticated` fetches
@@ -70,13 +84,19 @@ impl ApiClient {
         Ok(self.ytm.get_lyrics_id(id).await?)
     }
 
-    pub async fn lyrics(&self, lyrics_id: LyricsID<'_>) -> Result<Lyrics, ApiError> {
+    /// YouTube's lyrics page as ytmapi reads it: text and its source. The
+    /// words with timing, from whichever source has them, are
+    /// [`lyrics::find`].
+    pub async fn lyrics(
+        &self,
+        lyrics_id: LyricsID<'_>,
+    ) -> Result<ytmapi_rs::parse::Lyrics, ApiError> {
         Ok(self.ytm.get_lyrics(lyrics_id).await?)
     }
 
     /// One-shot: video id to lyric text and source. Fails when the track
     /// has no lyrics (the API surfaces that as an error).
-    pub async fn lyrics_for(&self, video_id: &str) -> Result<Lyrics, ApiError> {
+    pub async fn lyrics_for(&self, video_id: &str) -> Result<ytmapi_rs::parse::Lyrics, ApiError> {
         let id = self.lyrics_id(video_id).await?;
         self.lyrics(id).await
     }
