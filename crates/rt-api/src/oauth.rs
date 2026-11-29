@@ -480,12 +480,77 @@ const KEYRING_CLIENT_ID: &str = "oauth-client-id";
 const KEYRING_CLIENT_SECRET: &str = "oauth-client-secret";
 const KEYRING_COOKIE: &str = "browser-cookie";
 
+/// The credential store caps one secret at 2560 UTF-16 units, and a
+/// YouTube cookie header can exceed that. The cookie is stored as
+/// numbered slices — `browser-cookie/0`, `/1`, … — each comfortably
+/// under the cap, and joined on load.
+const KEYRING_COOKIE_PART: usize = 2000;
+/// Upper bound when clearing slices, so a load or clear can never spin.
+const KEYRING_COOKIE_PART_MAX: usize = 64;
+
+fn cookie_part_name(index: usize) -> String {
+    format!("{KEYRING_COOKIE}/{index}")
+}
+
+/// Split on characters, never inside one, so the join is exact.
+fn split_cookie(cookie: &str) -> Vec<String> {
+    if cookie.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = cookie.chars().collect();
+    chars
+        .chunks(KEYRING_COOKIE_PART)
+        .map(|chunk| chunk.iter().collect())
+        .collect()
+}
+
+/// Write the slices, and take any single-attribute cookie from an older
+/// build with them so it cannot resurrect.
+fn store_cookie_parts(parts: &[String]) -> Result<(), keyring::Error> {
+    for (index, part) in parts.iter().enumerate() {
+        keyring::Entry::new(KEYRING_SERVICE, &cookie_part_name(index))?.set_password(part)?;
+    }
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_COOKIE) {
+        let _ = entry.delete_credential();
+    }
+    Ok(())
+}
+
+/// Best-effort removal, so a half-written set of slices never stands for
+/// a cookie.
+fn clear_cookie_parts() {
+    for index in 0..KEYRING_COOKIE_PART_MAX {
+        let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &cookie_part_name(index)) else {
+            return;
+        };
+        match entry.delete_credential() {
+            Ok(()) => {}
+            Err(keyring::Error::NoEntry) => return,
+            Err(_) => return,
+        }
+    }
+}
+
+/// Read the slices back; `None` when there are none.
+fn load_cookie_parts() -> Option<String> {
+    let mut joined = String::new();
+    for index in 0..KEYRING_COOKIE_PART_MAX {
+        let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &cookie_part_name(index)) else {
+            break;
+        };
+        match entry.get_password() {
+            Ok(part) => joined.push_str(&part),
+            Err(_) => break,
+        }
+    }
+    (!joined.is_empty()).then_some(joined)
+}
+
 /// Fallback store for the session cookie when the OS credential store
 /// rejects it: `%LOCALAPPDATA%\bzvibs\session-cookie.txt`. The user
 /// profile directory is per-account and ACL-protected by Windows, which
 /// is a weaker guarantee than the credential manager but an honest one
-/// for a session credential that must exceed the manager's 2560-char
-/// secret limit after trimming.
+/// for a session credential that must not be lost to a storage limit.
 fn cookie_file() -> Option<std::path::PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -494,9 +559,9 @@ fn cookie_file() -> Option<std::path::PathBuf> {
 
 /// Persist a browser cookie header so the session restores on next
 /// launch. Only the session cookies are kept (see
-/// [`trim_to_session_cookies`]); if the credential store still refuses
-/// the value, it lands in the app-local fallback file instead — a live
-/// session must not be lost to a storage size limit.
+/// [`trim_to_session_cookies`]). The value goes to the credential store
+/// in slices; if even that is refused, it lands in the app-local
+/// fallback file instead — a live session must not be lost.
 pub fn store_browser_cookie(cookie: &str) -> Result<(), StoreError> {
     let trimmed = trim_to_session_cookies(cookie);
     if trimmed.is_empty() {
@@ -504,14 +569,13 @@ pub fn store_browser_cookie(cookie: &str) -> Result<(), StoreError> {
             "no session cookies in header".to_string(),
         ));
     }
-    match keyring::Entry::new(KEYRING_SERVICE, KEYRING_COOKIE)
-        .and_then(|entry| entry.set_password(&trimmed))
-    {
+    match store_cookie_parts(&split_cookie(&trimmed)) {
         Ok(()) => {
             let _ = std::fs::remove_file(cookie_file().unwrap_or_default());
             Ok(())
         }
         Err(e) => {
+            clear_cookie_parts();
             let path = cookie_file()
                 .ok_or_else(|| StoreError::Custom("no local app data directory".to_string()))?;
             if let Some(parent) = path.parent() {
@@ -528,6 +592,11 @@ pub fn store_browser_cookie(cookie: &str) -> Result<(), StoreError> {
 }
 
 pub fn load_browser_cookie() -> Option<String> {
+    if let Some(cookie) = load_cookie_parts() {
+        return Some(cookie);
+    }
+    // A single attribute from a build before the slices: still good until
+    // the next save replaces it.
     if let Some(cookie) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_COOKIE)
         .ok()
         .and_then(|entry| entry.get_password().ok())
@@ -535,11 +604,23 @@ pub fn load_browser_cookie() -> Option<String> {
     {
         return Some(cookie);
     }
-    let cookie = std::fs::read_to_string(cookie_file()?).ok()?;
-    (!cookie.trim().is_empty()).then(|| cookie.trim().to_string())
+    // A cookie in the fallback file (the credential store refused it
+    // whole): try the slices again — they fit — and only leave the file
+    // behind when the store still says no.
+    let path = cookie_file()?;
+    let cookie = std::fs::read_to_string(&path).ok()?;
+    let cookie = cookie.trim().to_string();
+    if cookie.is_empty() {
+        return None;
+    }
+    if store_cookie_parts(&split_cookie(&cookie)).is_ok() {
+        let _ = std::fs::remove_file(&path);
+    }
+    Some(cookie)
 }
 
 pub fn clear_browser_cookie() {
+    clear_cookie_parts();
     if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_COOKIE) {
         let _ = entry.delete_credential();
     }
@@ -618,6 +699,26 @@ pub fn clear_token() -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_cookie_is_split_on_characters_and_joins_exactly() {
+        // 4,500 ASCII units plus multi-byte ones: the slices must never cut
+        // inside a character, and the join must restore the whole.
+        let mut cookie = "SAPISID=abc123; ".repeat(280);
+        cookie.push_str("VISITOR_INFO1_LIVE=éè€平平");
+        let parts = split_cookie(&cookie);
+        assert!(parts.len() >= 3, "{} slices", parts.len());
+        for part in &parts {
+            assert!(part.chars().count() <= KEYRING_COOKIE_PART);
+        }
+        assert_eq!(parts.concat(), cookie);
+    }
+
+    #[test]
+    fn a_short_cookie_is_a_single_slice() {
+        assert_eq!(split_cookie("SAPISID=x").len(), 1);
+        assert!(split_cookie("").is_empty());
+    }
 
     #[test]
     fn missing_env_is_an_instructions_error_not_a_panic() {

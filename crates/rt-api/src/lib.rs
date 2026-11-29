@@ -15,7 +15,7 @@ pub use feed::{
     Action, Card, CardKind, Chip, Destination, Layout, More, Page, Rank, Reader, Shape, Shelf,
     Target, Trend,
 };
-pub use guard::{GuardError, guard};
+pub use guard::{GuardError, guard, guard_with};
 pub use http::HttpError;
 pub use lyrics::{LyricLine, Lyrics};
 pub use model::{Track, TrackKind, TrackPage};

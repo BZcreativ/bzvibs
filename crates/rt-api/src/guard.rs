@@ -2,8 +2,8 @@
 //! host allowlisted to Google's content families and LRCLIB, and every
 //! address the host resolves to must be public. Loopback, private,
 //! link-local, CGNAT, reserved, and documentation ranges are all rejected.
-//! Callers fetch the returned [`Url`] with redirects disabled, so the guard
-//! covers every hop.
+//! Callers fetch the returned [`Url`] and re-guard every redirect hop the
+//! same way, so the guard covers the whole chain.
 
 use std::io;
 use std::net::{IpAddr, ToSocketAddrs};

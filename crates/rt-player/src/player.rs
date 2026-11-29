@@ -7,7 +7,7 @@
 use crate::queue::{AdvanceOutcome, RepeatMode, TrackQueue};
 use rt_api::Track;
 use rt_audio::{Player, decode, linear_resample};
-use rt_stream::{StreamResolver, VideoId, YtDlpResolver, fetch_full};
+use rt_stream::{FetchError, StreamResolver, VideoId, YtDlpResolver, fetch_full};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::mpsc::{Receiver, Sender};
@@ -847,23 +847,35 @@ async fn load_track(
     device_rate: u32,
     device_channels: u16,
 ) -> Result<Vec<f32>, String> {
-    let resolved = resolver.resolve(id).await.map_err(|e| e.to_string())?;
-    // Transient CDN resets happen; retry the fetch a few times.
-    let mut bytes: Option<Vec<u8>> = None;
     let mut last_err = String::new();
-    for attempt in 0..3u32 {
-        match fetch_full(&resolved).await {
-            Ok(b) => {
-                bytes = Some(b);
-                break;
-            }
-            Err(e) => {
-                last_err = e.to_string();
-                tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt + 1))).await;
-            }
+    for round in 0..3u32 {
+        let resolved = resolver.resolve(id).await.map_err(|e| e.to_string())?;
+        let mut err = match fetch_full(&resolved).await {
+            Ok(bytes) => return decoded_to_device(bytes, device_rate, device_channels),
+            Err(e) => e,
+        };
+        // One same-URL retry for a dropped connection. Anything pointing at
+        // the URL itself — a stale 403, a truncation, a refused redirect —
+        // goes straight to a fresh resolve next round.
+        if matches!(err, FetchError::Http(_)) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            err = match fetch_full(&resolved).await {
+                Ok(bytes) => return decoded_to_device(bytes, device_rate, device_channels),
+                Err(e) => e,
+            };
         }
+        last_err = format!("fetch: {err}");
+        tokio::time::sleep(Duration::from_millis(300 * u64::from(round + 1))).await;
     }
-    let bytes = bytes.ok_or_else(|| format!("fetch: {last_err}"))?;
+    Err(last_err)
+}
+
+/// Decode a fetched stream and bring it to the device's layout.
+fn decoded_to_device(
+    bytes: Vec<u8>,
+    device_rate: u32,
+    device_channels: u16,
+) -> Result<Vec<f32>, String> {
     let decoded = decode(Box::new(Cursor::new(bytes))).map_err(|e| e.to_string())?;
     let resampled = linear_resample(
         &decoded.samples,
