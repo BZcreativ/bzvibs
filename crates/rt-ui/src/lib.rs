@@ -407,6 +407,8 @@ pub struct BzvibsApp {
     pub toasts: Vec<Toast>,
     /// The engine notice last shown; notices are counted, so each shows once.
     last_notice: u64,
+    /// Ticks since launch: drives the indeterminate loading pulse.
+    tick_no: u64,
     checkpoint: Checkpoint,
     /// Where the track being restored should stand, until the engine has it.
     pending_resume: Option<(String, f64)>,
@@ -482,6 +484,7 @@ impl Default for BzvibsApp {
             unavailable: HashSet::new(),
             toasts: Vec::new(),
             last_notice: 0,
+            tick_no: 0,
             checkpoint: Checkpoint::new(),
             pending_resume: None,
             session_warned: false,
@@ -1785,6 +1788,7 @@ impl BzvibsApp {
             }
             Message::Tick => {
                 let mut tasks: Vec<Task<Message>> = Vec::new();
+                self.tick_no = self.tick_no.wrapping_add(1);
                 if let Some(player) = &self.player {
                     self.status = player.status();
                 }

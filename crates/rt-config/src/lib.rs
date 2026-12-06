@@ -4,6 +4,7 @@
 //! files.
 
 pub mod lyrics_cache;
+pub mod resolve_cache;
 pub mod session;
 pub mod ui_prefs;
 

@@ -14,11 +14,11 @@ use crate::{AuthState, BzvibsApp, Message, RightTab, Section};
 use iced::widget::slider::{Handle, HandleShape, Rail};
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Stack, button, checkbox, column, container, pick_list, row, scrollable, slider, space, text,
-    text_input,
+    Stack, button, checkbox, column, container, pick_list, progress_bar, row, scrollable, slider,
+    space, text, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Fill, Length};
-use rt_player::TransportState;
+use rt_player::{LoadProgress, LoadStage, TransportState};
 
 fn luminance(c: Color) -> f32 {
     0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
@@ -31,6 +31,26 @@ fn on_accent(p: &Palette) -> Color {
     } else {
         Color::WHITE
     }
+}
+
+/// The load stage as words, in the playback bar and the stage caption
+/// alike: "resolving", "fetching 42%", "fetching", "decoding".
+fn load_stage_text(progress: LoadProgress) -> String {
+    match progress.stage {
+        LoadStage::Resolving => "resolving".to_string(),
+        LoadStage::Fetching => match progress.frac {
+            Some(f) => format!("fetching {}%", (f * 100.0).round() as u32),
+            None => "fetching".to_string(),
+        },
+        LoadStage::Decoding => "decoding".to_string(),
+    }
+}
+
+/// Triangle wave 0→1→0 over ~1.2 s, driven by the 20 fps tick, so an
+/// unknown-progress load (resolving, decoding, no total) visibly moves.
+fn pulse(tick_no: u64) -> f32 {
+    let phase = (tick_no % 24) as f32 / 24.0;
+    1.0 - (phase * 2.0 - 1.0).abs()
 }
 
 fn accent_gradient(p: &Palette) -> Background {
@@ -421,7 +441,10 @@ fn visualizer_card(app: &BzvibsApp, side: f32) -> Element<'static, Message> {
 
     // Caption line under the ring.
     let caption = match &transport {
-        TransportState::Loading(what) => format!("loading {what}…"),
+        TransportState::Loading(what) => match app.status.load_progress {
+            Some(prog) => format!("loading {what} — {}…", load_stage_text(prog)),
+            None => format!("loading {what}…"),
+        },
         TransportState::Playing => String::new(),
         TransportState::Paused => "paused".to_string(),
         TransportState::Stopped => "search to fill this stage".to_string(),
@@ -1591,8 +1614,19 @@ where
 
 fn playback_bar(app: &BzvibsApp) -> Element<'static, Message> {
     let p = theme::at(app.theme_index);
-    let playing = app.status.transport == TransportState::Playing;
-    let paused = app.status.transport == TransportState::Paused;
+    let transport = app.status.transport.clone();
+    let playing = transport == TransportState::Playing;
+    let paused = transport == TransportState::Paused;
+    // While the standing track is on its way in, the seek bar shows the
+    // load instead: determinate when the fetch knows its total, a pulse
+    // while it does not.
+    let loading = matches!(transport, TransportState::Loading(_));
+    let load_label = loading.then(|| {
+        app.status
+            .load_progress
+            .map(load_stage_text)
+            .unwrap_or_else(|| "loading".to_string())
+    });
     let play_label = if playing {
         "❚❚".to_string()
     } else {
@@ -1605,6 +1639,27 @@ fn playback_bar(app: &BzvibsApp) -> Element<'static, Message> {
         (position / duration) as f32
     } else {
         0.0
+    };
+
+    let track_bar: Element<'static, Message> = if loading {
+        let value = app
+            .status
+            .load_progress
+            .and_then(|prog| prog.frac)
+            .unwrap_or_else(|| pulse(app.tick_no));
+        progress_bar(0.0..=1.0, value)
+            .girth(6)
+            .style(move |_t| progress_bar::Style {
+                background: Background::Color(p.bg_card_active),
+                bar: Background::Color(p.accent),
+                border: Border {
+                    radius: 3.0.into(),
+                    ..Border::default()
+                },
+            })
+            .into()
+    } else {
+        accent_slider(p, 0.0..=1.0, frac, Message::SeekChanged).into()
     };
 
     // The heart shows the current track's like state, unconfirmed taps
@@ -1622,10 +1677,16 @@ fn playback_bar(app: &BzvibsApp) -> Element<'static, Message> {
         text(format!("{} / {}", mmss(position), mmss(duration)))
             .size(11)
             .color(p.text_dim),
-        accent_slider(p, 0.0..=1.0, frac, Message::SeekChanged),
-        text(if paused { "paused" } else { "" })
-            .size(10)
-            .color(p.text_dim),
+        track_bar,
+        text(if paused {
+            "paused".to_string()
+        } else {
+            load_label
+                .map(|stage| format!("{stage}…"))
+                .unwrap_or_default()
+        })
+        .size(10)
+        .color(p.text_dim),
         round_button(p, "⤨".to_string(), false, Message::ShuffleToggled),
         round_button(p, "↻".to_string(), false, Message::RepeatCycled),
         text(format!("{:?}", app.repeat)).size(9).color(p.text_dim),

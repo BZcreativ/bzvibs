@@ -502,7 +502,7 @@ fn stream(video_id: &str) {
         );
         println!("resolve_ms: {}", started.elapsed().as_millis());
 
-        let bytes = match rt_stream::fetch_full(&resolved).await {
+        let bytes = match rt_stream::fetch_full(&resolved, |_, _| {}).await {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("fetch failed: {e}");
@@ -664,7 +664,7 @@ fn fetch_mt(video_id: &str) {
         };
         eprintln!("resolved in {} ms", started.elapsed().as_millis());
         let fetch_started = Instant::now();
-        match rt_stream::fetch_full(&resolved).await {
+        match rt_stream::fetch_full(&resolved, |_, _| {}).await {
             Ok(b) => println!(
                 "fetched {} bytes in {} ms",
                 b.len(),
@@ -1104,7 +1104,7 @@ fn sync(
                 std::process::exit(1);
             }
         };
-        let bytes = match rt_stream::fetch_full(&resolved).await {
+        let bytes = match rt_stream::fetch_full(&resolved, |_, _| {}).await {
             Ok(bytes) => bytes,
             Err(e) => {
                 eprintln!("fetch failed: {e}");

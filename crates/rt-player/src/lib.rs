@@ -4,6 +4,7 @@ pub mod player;
 pub mod queue;
 
 pub use player::{
-    Cmd, Notice, PlayerHandle, RESUME_TAIL_SECS, RestoredQueue, Status, TransportState,
+    Cmd, LoadProgress, LoadStage, Notice, PlayerHandle, RESUME_TAIL_SECS, RestoredQueue, Status,
+    TransportState,
 };
 pub use queue::{AdvanceOutcome, RepeatMode, TrackQueue};

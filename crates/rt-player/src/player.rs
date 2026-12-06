@@ -7,9 +7,12 @@
 use crate::queue::{AdvanceOutcome, RepeatMode, TrackQueue};
 use rt_api::Track;
 use rt_audio::{Player, decode, linear_resample};
-use rt_stream::{FetchError, StreamResolver, VideoId, YtDlpResolver, fetch_full};
+use rt_stream::{
+    FetchError, ResolvedStream, StreamResolver, VideoId, YtDlpResolver, fetch_full,
+};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +32,84 @@ pub enum TransportState {
     Loading(String),
     Playing,
     Paused,
+}
+
+/// Where a track's load stands, for the UI's loading indicator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadStage {
+    /// Asking yt-dlp for a playable stream URL.
+    Resolving,
+    /// Downloading the audio bytes.
+    Fetching,
+    /// Decoding what came in.
+    Decoding,
+}
+
+/// A snapshot of an in-flight load, published into [`Status`] each tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoadProgress {
+    pub stage: LoadStage,
+    /// 0..=1 while the total size is known; None while it is not
+    /// (resolving, decoding, a total the probe never returned).
+    pub frac: Option<f32>,
+}
+
+/// The `permille` value meaning "no percentage is known".
+const PERMILLE_NONE: u16 = u16::MAX;
+
+/// Bytes done over total as 0..=1000. An over-reporting `done` clamps to
+/// the total; a total of 0 (size never known) gives the sentinel.
+fn download_permille(done: u64, total: u64) -> u16 {
+    if total == 0 {
+        PERMILLE_NONE
+    } else {
+        ((done.min(total) as u128 * 1000) / total as u128) as u16
+    }
+}
+
+/// Telemetry for one in-flight load: the loader thread writes it, the
+/// engine's tick reads it. Relaxed orderings suffice — pure display data.
+struct LiveLoad {
+    stage: AtomicU8,
+    permille: AtomicU16,
+}
+
+impl LiveLoad {
+    fn new() -> Arc<Self> {
+        Arc::new(LiveLoad {
+            stage: AtomicU8::new(LoadStage::Resolving as u8),
+            permille: AtomicU16::new(PERMILLE_NONE),
+        })
+    }
+
+    fn set_stage(&self, stage: LoadStage) {
+        self.stage.store(stage as u8, Ordering::Relaxed);
+    }
+
+    fn set_progress(&self, done: u64, total: u64) {
+        self.permille
+            .store(download_permille(done, total), Ordering::Relaxed);
+    }
+
+    fn read(&self) -> LoadProgress {
+        let stage = match self.stage.load(Ordering::Relaxed) {
+            0 => LoadStage::Resolving,
+            1 => LoadStage::Fetching,
+            _ => LoadStage::Decoding,
+        };
+        let permille = self.permille.load(Ordering::Relaxed);
+        LoadProgress {
+            stage,
+            frac: (permille != PERMILLE_NONE).then(|| permille as f32 / 1000.0),
+        }
+    }
+}
+
+/// Whether a loader result for `finished` concerns the track now standing.
+/// Stale results — a prefetch overtaken by a user's next click — must not
+/// touch the active load's progress.
+fn concerns_current(finished: &str, current: Option<&Track>) -> bool {
+    current.is_some_and(|t| t.video_id == finished)
 }
 
 /// Something the engine did on its own that the user should hear about once.
@@ -61,6 +142,9 @@ pub struct Status {
     /// The latest notice and a sequence number that only grows: the UI shows
     /// each one once.
     pub notice: Option<(u64, Notice)>,
+    /// How the standing track's load is coming along, while the transport
+    /// is [`TransportState::Loading`]; None the rest of the time.
+    pub load_progress: Option<LoadProgress>,
 }
 
 impl Default for Status {
@@ -78,6 +162,7 @@ impl Default for Status {
             queue: Arc::from(Vec::new()),
             order: Arc::from(Vec::new()),
             notice: None,
+            load_progress: None,
         }
     }
 }
@@ -133,8 +218,9 @@ enum Internal {
     },
 }
 
-/// One load request: (video id, sample rate, channel count, answer channel).
-type Job = (String, u32, u16, Sender<Internal>);
+/// One load request: (video id, sample rate, channel count, answer
+/// channel, live progress handle).
+type Job = (String, u32, u16, Sender<Internal>, Arc<LiveLoad>);
 
 /// The output device's format.
 #[derive(Clone, Copy)]
@@ -300,8 +386,9 @@ struct Engine {
     feeder: Option<Feeder>,
     status: Arc<Mutex<Status>>,
     cache: HashMap<String, Arc<Vec<f32>>>,
-    /// Video ids sent to the loader and not yet answered.
-    pending: HashSet<String>,
+    /// Video ids sent to the loader and not yet answered, with the live
+    /// handle each job reports its progress through.
+    pending: HashMap<String, Arc<LiveLoad>>,
     /// Video ids the loader has refused since the last track that played.
     /// Never asked for twice in a row: one dead video in a liked list must
     /// not cost a resolve every time its turn comes up.
@@ -348,15 +435,18 @@ impl Engine {
 
     /// Hand a track to the loader, once per video id.
     fn load(&mut self, track: &Track) {
-        if self.pending.contains(&track.video_id) {
+        if self.pending.contains_key(&track.video_id) {
             return;
         }
-        self.pending.insert(track.video_id.clone());
+        let live = LiveLoad::new();
+        self.pending
+            .insert(track.video_id.clone(), live.clone());
         let _ = self.jobs.send((
             track.video_id.clone(),
             self.layout.rate,
             self.layout.channels,
             self.loaded.clone(),
+            live,
         ));
     }
 
@@ -404,6 +494,7 @@ impl Engine {
             } else {
                 TransportState::Playing
             };
+            s.load_progress = None;
         }
         self.feeder = Some(feeder);
     }
@@ -421,6 +512,12 @@ impl Engine {
         if let Ok(mut s) = self.status.lock() {
             s.current = Some(track.clone());
             s.transport = TransportState::Loading(track.title.clone());
+            // Seeded so the very first frame already shows a stage; the
+            // loader's live handle takes over on the next tick.
+            s.load_progress = Some(LoadProgress {
+                stage: LoadStage::Resolving,
+                frac: None,
+            });
             s.position_secs = 0.0;
             s.duration_secs = 0.0;
             s.error = None;
@@ -499,6 +596,7 @@ impl Engine {
         if let Ok(mut s) = self.status.lock() {
             s.transport = TransportState::Stopped;
             s.error = reason.map(str::to_string);
+            s.load_progress = None;
             if reason.is_none() {
                 s.position_secs = 0.0;
             }
@@ -531,7 +629,10 @@ impl Engine {
             Internal::Loaded { video_id, samples } => {
                 self.pending.remove(&video_id);
                 self.cache.insert(video_id.clone(), samples.clone());
-                if self.current().is_some_and(|t| t.video_id == video_id) {
+                // install() clears the loading indicator; a stale result
+                // (this track was overtaken) leaves the standing track's
+                // progress alone.
+                if concerns_current(&video_id, self.current().as_ref()) {
                     let resume = self.intent_paused.then(|| self.resume.unwrap_or(0.0));
                     self.install(samples, resume);
                     // This one plays: the refusals before it no longer count.
@@ -541,7 +642,7 @@ impl Engine {
             Internal::LoadFailed { video_id, error } => {
                 self.pending.remove(&video_id);
                 eprintln!("load failed for {video_id}: {error}");
-                if self.current().is_some_and(|t| t.video_id == video_id) {
+                if concerns_current(&video_id, self.current().as_ref()) {
                     self.current_failed(error);
                 } else if is_unavailable(&error) {
                     // A prefetch of a video that is gone for good: its turn
@@ -659,6 +760,7 @@ impl Engine {
     /// Feeder tick: top up the ring, mirror position, detect the end of a
     /// track, and keep the next one prefetched.
     fn tick(&mut self) {
+        self.publish_load_progress();
         let Some(f) = self.feeder.as_mut() else {
             return;
         };
@@ -691,6 +793,27 @@ impl Engine {
         }
     }
 
+    /// Mirror the standing track's load telemetry into the status. Only the
+    /// track now standing counts: a prefetch still running after the user
+    /// clicked something else keeps loading unseen.
+    fn publish_load_progress(&mut self) {
+        let loading = self
+            .status
+            .lock()
+            .map(|s| matches!(s.transport, TransportState::Loading(_)))
+            .unwrap_or(false);
+        if !loading {
+            return;
+        }
+        let progress = self
+            .current()
+            .and_then(|t| self.pending.get(&t.video_id))
+            .map(|live| live.read());
+        if let Ok(mut s) = self.status.lock() {
+            s.load_progress = progress;
+        }
+    }
+
     /// Keep the next track that can play one resolve ahead of the queue. A
     /// track already known to be gone is looked past: the one after it is
     /// what the queue will need.
@@ -704,7 +827,7 @@ impl Engine {
             return;
         };
         let fresh =
-            !self.cache.contains_key(&next.video_id) && !self.pending.contains(&next.video_id);
+            !self.cache.contains_key(&next.video_id) && !self.pending.contains_key(&next.video_id);
         if fresh {
             self.load(&next);
         }
@@ -769,11 +892,19 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
                     return;
                 }
             };
-            while let Ok((video_id, rate, channels, itx)) = job_rx.recv() {
+            while let Ok((video_id, rate, channels, itx, live)) = job_rx.recv() {
                 let msg = match VideoId::parse(&video_id) {
                     Ok(id) => {
                         let resolver = YtDlpResolver;
-                        match rt.block_on(load_track(&resolver, &id, rate, channels)) {
+                        let cache_dir = rt_config::resolve_cache::resolve_dir();
+                        match rt.block_on(load_track(
+                            &resolver,
+                            &id,
+                            rate,
+                            channels,
+                            &live,
+                            &cache_dir,
+                        )) {
                             Ok(samples) => Internal::Loaded {
                                 video_id: id.as_str().to_string(),
                                 samples: Arc::new(samples),
@@ -804,7 +935,7 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
         feeder: None,
         status,
         cache: HashMap::new(),
-        pending: HashSet::new(),
+        pending: HashMap::new(),
         known_bad: HashSet::new(),
         jobs: job_tx,
         loaded: itx,
@@ -841,17 +972,32 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
     }
 }
 
-async fn load_track(
-    resolver: &YtDlpResolver,
+async fn load_track<R: StreamResolver>(
+    resolver: &R,
     id: &VideoId,
     device_rate: u32,
     device_channels: u16,
+    live: &LiveLoad,
+    cache_dir: &std::path::Path,
 ) -> Result<Vec<f32>, String> {
     let mut last_err = String::new();
     for round in 0..3u32 {
-        let resolved = resolver.resolve(id).await.map_err(|e| e.to_string())?;
-        let mut err = match fetch_full(&resolved).await {
-            Ok(bytes) => return decoded_to_device(bytes, device_rate, device_channels),
+        live.set_stage(LoadStage::Resolving);
+        let resolved = if round == 0 {
+            // Within the cache's TTL this answers at once, without the
+            // several-second resolver round-trip.
+            obtain_resolved_with(resolver, id.as_str(), cache_dir, now_ms()).await?
+        } else {
+            // A retry means the old URL is suspect: resolve fresh and
+            // refresh the cache with the new answer.
+            let resolved = resolver.resolve(id).await.map_err(|e| e.to_string())?;
+            cache_store(cache_dir, id.as_str(), &resolved, now_ms());
+            resolved
+        };
+        live.set_stage(LoadStage::Fetching);
+        let mut err = match fetch_full(&resolved, |done, total| live.set_progress(done, total)).await
+        {
+            Ok(bytes) => return decode_to_device(bytes, device_rate, device_channels, live),
             Err(e) => e,
         };
         // One same-URL retry for a dropped connection. Anything pointing at
@@ -859,8 +1005,9 @@ async fn load_track(
         // goes straight to a fresh resolve next round.
         if matches!(err, FetchError::Http(_)) {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            err = match fetch_full(&resolved).await {
-                Ok(bytes) => return decoded_to_device(bytes, device_rate, device_channels),
+            err = match fetch_full(&resolved, |done, total| live.set_progress(done, total)).await
+            {
+                Ok(bytes) => return decode_to_device(bytes, device_rate, device_channels, live),
                 Err(e) => e,
             };
         }
@@ -868,6 +1015,69 @@ async fn load_track(
         tokio::time::sleep(Duration::from_millis(300 * u64::from(round + 1))).await;
     }
     Err(last_err)
+}
+
+/// Decode a fetched track and bring it to the device's layout, with the
+/// decode stage on the live handle so the indicator does not sit on a
+/// finished fetch.
+fn decode_to_device(
+    bytes: Vec<u8>,
+    device_rate: u32,
+    device_channels: u16,
+    live: &LiveLoad,
+) -> Result<Vec<f32>, String> {
+    live.set_stage(LoadStage::Decoding);
+    decoded_to_device(bytes, device_rate, device_channels)
+}
+
+/// The resolved stream for a load: a cache entry within its TTL answers
+/// without the resolver at all; on a miss the resolver runs and its
+/// answer is cached for the next ask.
+async fn obtain_resolved_with<R: StreamResolver>(
+    resolver: &R,
+    video_id: &str,
+    dir: &std::path::Path,
+    now_ms: u64,
+) -> Result<ResolvedStream, String> {
+    if let Some(cached) = rt_config::resolve_cache::load_resolve_from(dir, video_id, now_ms) {
+        // The file was written by an earlier run — untrusted like any
+        // other disk content — so the shape is re-checked on the way out,
+        // offline; the address checks ran when the URL was minted.
+        let url = rt_api::guard_shape(&cached.url).map_err(|e| e.to_string())?;
+        return Ok(ResolvedStream {
+            url,
+            headers: cached.headers,
+        });
+    }
+    let id = VideoId::parse(video_id).map_err(|e| e.to_string())?;
+    let resolved = resolver.resolve(&id).await.map_err(|e| e.to_string())?;
+    cache_store(dir, video_id, &resolved, now_ms);
+    Ok(resolved)
+}
+
+/// Store a fresh resolve for the next ask; a cache that cannot be written
+/// never blocks playback.
+fn cache_store(dir: &std::path::Path, video_id: &str, resolved: &ResolvedStream, now_ms: u64) {
+    if let Err(e) = rt_config::resolve_cache::store_resolve_to(
+        dir,
+        video_id,
+        &rt_config::resolve_cache::CachedResolve {
+            url: resolved.url.to_string(),
+            headers: resolved.headers.clone(),
+            resolved_at_ms: now_ms,
+        },
+    ) {
+        eprintln!("[resolve-cache] store failed: {e}");
+    }
+}
+
+/// Wall-clock milliseconds since the epoch; 0 if the clock is before the
+/// epoch, which only makes entries look fresh — harmless.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Decode a fetched stream and bring it to the device's layout.
@@ -909,6 +1119,7 @@ fn fix_channels(samples: Vec<f32>, from: usize, to: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rt_stream::ResolveError;
 
     #[test]
     fn channel_fix_duplicates_mono_to_stereo_and_back() {
@@ -955,5 +1166,198 @@ mod tests {
             "yt-dlp failed: timed out waiting for the process"
         ));
         assert!(!is_unavailable("decode: InvalidData"));
+    }
+
+    fn track(id: &str) -> Track {
+        Track {
+            video_id: id.into(),
+            title: "probe".into(),
+            artist: "probe".into(),
+            album: None,
+            duration: "3:33".into(),
+            kind: rt_api::TrackKind::Song,
+        }
+    }
+
+    #[test]
+    fn download_permille_maps_clamps_and_stays_unknown_without_a_total() {
+        // The whole file: 1000.
+        assert_eq!(download_permille(1_000, 1_000), 1000);
+        // Half of a two-million-byte file.
+        assert_eq!(download_permille(1_000_000, 2_000_000), 500);
+        // A chunk overshooting the total clamps instead of rounding above it.
+        assert_eq!(download_permille(1_500, 1_000), 1000);
+        // No known size: the sentinel the UI reads as "no percentage".
+        assert_eq!(download_permille(42, 0), PERMILLE_NONE);
+    }
+
+    #[test]
+    fn a_live_load_round_trips_stage_and_known_unknown_fractions() {
+        let live = LiveLoad::new();
+        assert_eq!(
+            live.read(),
+            LoadProgress {
+                stage: LoadStage::Resolving,
+                frac: None
+            }
+        );
+        live.set_stage(LoadStage::Fetching);
+        live.set_progress(250, 1000);
+        assert_eq!(
+            live.read(),
+            LoadProgress {
+                stage: LoadStage::Fetching,
+                frac: Some(0.25)
+            }
+        );
+        // The fetch finished, then decode took over: the bar sits full.
+        live.set_progress(1000, 1000);
+        live.set_stage(LoadStage::Decoding);
+        assert_eq!(
+            live.read(),
+            LoadProgress {
+                stage: LoadStage::Decoding,
+                frac: Some(1.0)
+            }
+        );
+    }
+
+    #[test]
+    fn a_load_result_only_concerns_the_track_now_standing() {
+        // The track the user clicked last.
+        let standing = track("bbbbbbbbbbb");
+        assert!(concerns_current("bbbbbbbbbbb", Some(&standing)));
+        // A prefetch overtaken by that click is stale: its result must not
+        // touch the standing track's loading indicator.
+        assert!(!concerns_current("aaaaaaaaaaa", Some(&standing)));
+        // Nothing standing: nothing to concern.
+        assert!(!concerns_current("bbbbbbbbbbb", None));
+    }
+
+    // ---- resolve cache ----
+
+    /// A resolver that counts how often it was asked: the point of the
+    /// cache is answering without it.
+    struct RecordingResolver {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StreamResolver for RecordingResolver {
+        async fn resolve(&self, _id: &VideoId) -> Result<ResolvedStream, ResolveError> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(ResolvedStream {
+                url: url::Url::parse(
+                    "https://rr3---sn-x.googlevideo.com/videoplayback?itag=140&clen=3459077",
+                )
+                .unwrap(),
+                headers: vec![("User-Agent".into(), "com.google.ios.youtube/19.29.1".into())],
+            })
+        }
+    }
+
+    fn calls_of(resolver: &RecordingResolver) -> usize {
+        resolver.calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0),
+        ))
+    }
+
+    const NOW: u64 = 1_000_000_000;
+
+    fn stored_entry(url: &str, at_ms: u64) -> rt_config::resolve_cache::CachedResolve {
+        rt_config::resolve_cache::CachedResolve {
+            url: url.into(),
+            headers: vec![("User-Agent".into(), "stored-ua".into())],
+            resolved_at_ms: at_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fresh_cache_entry_answers_without_the_resolver() {
+        let dir = temp_dir("rt-player-resolve-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let resolver = RecordingResolver {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let url = "https://rr1---sn-y.googlevideo.com/videoplayback?itag=140";
+        rt_config::resolve_cache::store_resolve_to(
+            &dir,
+            "dQw4w9WgXcQ",
+            &stored_entry(url, NOW),
+        )
+        .unwrap();
+        let resolved = obtain_resolved_with(&resolver, "dQw4w9WgXcQ", &dir, NOW + 1)
+            .await
+            .unwrap();
+        assert_eq!(calls_of(&resolver), 0, "the cache must answer alone");
+        assert_eq!(resolved.url.as_str(), url);
+        assert!(
+            resolved
+                .headers
+                .iter()
+                .any(|(k, v)| k == "User-Agent" && v == "stored-ua"),
+            "the stored headers are replayed: {:?}",
+            resolved.headers
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn without_an_entry_the_resolver_runs_and_its_answer_is_cached() {
+        let dir = temp_dir("rt-player-resolve-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let resolver = RecordingResolver {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let first = obtain_resolved_with(&resolver, "dQw4w9WgXcQ", &dir, NOW)
+            .await
+            .unwrap();
+        assert_eq!(calls_of(&resolver), 1);
+        // The answer landed on disk, and the next ask within the TTL does
+        // not pay the resolver again.
+        let second = obtain_resolved_with(&resolver, "dQw4w9WgXcQ", &dir, NOW + 1)
+            .await
+            .unwrap();
+        assert_eq!(calls_of(&resolver), 1);
+        assert_eq!(second.url, first.url);
+        let stored =
+            rt_config::resolve_cache::load_resolve_from(&dir, "dQw4w9WgXcQ", NOW + 1).unwrap();
+        assert_eq!(stored.url, first.url.as_str());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_expired_entry_sends_the_resolver_again_and_refreshes_the_cache() {
+        let dir = temp_dir("rt-player-resolve-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let resolver = RecordingResolver {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let old = "https://rr9---sn-old.googlevideo.com/videoplayback?itag=140";
+        rt_config::resolve_cache::store_resolve_to(
+            &dir,
+            "dQw4w9WgXcQ",
+            &stored_entry(old, NOW - rt_config::resolve_cache::RESOLVE_TTL_MS),
+        )
+        .unwrap();
+        let resolved = obtain_resolved_with(&resolver, "dQw4w9WgXcQ", &dir, NOW)
+            .await
+            .unwrap();
+        assert_eq!(calls_of(&resolver), 1, "an expired entry is not served");
+        assert_ne!(resolved.url.as_str(), old);
+        let stored = rt_config::resolve_cache::load_resolve_from(&dir, "dQw4w9WgXcQ", NOW).unwrap();
+        assert_eq!(stored.url, resolved.url.as_str());
+        assert_eq!(stored.resolved_at_ms, NOW, "the entry is refreshed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

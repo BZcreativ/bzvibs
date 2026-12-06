@@ -130,7 +130,14 @@ async fn send(
 /// the URL itself (a stale 403, a 5xx) comes back at once — retrying it on
 /// the same URL is pointless; the caller re-resolves. Connection errors are
 /// worth retries here.
-pub async fn fetch_full(resolved: &ResolvedStream) -> Result<Vec<u8>, FetchError> {
+/// Downloads the whole track. `on_progress` reports `(bytes_done, total)`
+/// right after the length probe and again after every chunk that lands; a
+/// total of 0 means the size stayed unknown, and the callback still
+/// carries the bytes fetched so far.
+pub async fn fetch_full(
+    resolved: &ResolvedStream,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<Vec<u8>, FetchError> {
     let client = client()?;
 
     // Probe the total size with a one-byte range; Content-Range carries
@@ -152,6 +159,7 @@ pub async fn fetch_full(resolved: &ResolvedStream) -> Result<Vec<u8>, FetchError
         .and_then(|v| v.rsplit('/').next())
         .and_then(|s| s.trim().parse().ok())
         .ok_or_else(|| FetchError::NoLength(probe.status().as_u16()))?;
+    on_progress(0, total);
 
     let mut out = Vec::with_capacity(total as usize);
     let mut pos = 0u64;
@@ -198,6 +206,7 @@ pub async fn fetch_full(resolved: &ResolvedStream) -> Result<Vec<u8>, FetchError
             return Err(FetchError::Truncated(pos + bytes.len() as u64, total));
         }
         out.extend_from_slice(&bytes);
+        on_progress((pos + bytes.len() as u64).min(total), total);
         pos = end + 1;
     }
     Ok(out)
