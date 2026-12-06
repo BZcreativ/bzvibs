@@ -83,6 +83,20 @@ pub fn guard_with(
     Ok(url)
 }
 
+/// Re-guard a URL a previous guarded resolve minted (a cache entry read
+/// back from disk). Everything that needs no network re-runs: scheme,
+/// port, the host allowlist, and the name rules. The resolved-address
+/// checks ran when the URL was minted; a host inside the allowlisted
+/// families resolves only through its operators' nameservers, so at load
+/// time the shape is what a tampered file can still get wrong.
+pub fn guard_shape(raw: &str) -> Result<Url, GuardError> {
+    // A documentation-range address stands in for the (already done)
+    // resolution: it is public, so the shape is what decides here.
+    guard_with(raw, |_| {
+        Ok(vec![IpAddr::V4(std::net::Ipv4Addr::new(142, 250, 1, 1))])
+    })
+}
+
 fn allowed(host: &str) -> bool {
     ALLOWED_SUFFIXES
         .iter()
@@ -217,6 +231,32 @@ mod tests {
         ] {
             let err = guard_with(raw, public).unwrap_err();
             assert!(matches!(err, GuardError::Host(_)), "{raw}: {err}");
+        }
+    }
+
+    // A shape re-check needs no network: it accepts what full guard
+    // accepts on shape, and refuses everything else, offline.
+    #[test]
+    fn a_shape_check_accepts_allowlisted_hosts_offline() {
+        for raw in [
+            "https://rr3---sn-jvhh4pcgx-ajts.googlevideo.com/videoplayback?itag=140",
+            "https://music.youtube.com/youtubei/v1/search",
+        ] {
+            guard_shape(raw).expect(raw);
+        }
+    }
+
+    #[test]
+    fn a_shape_check_refuses_off_shape_urls_without_the_network() {
+        let cases: [&str; 5] = [
+            "http://rr3.googlevideo.com/x",
+            "https://rr3.googlevideo.com:8443/x",
+            "https://127.0.0.1/x",
+            "https://evil.example.com/x",
+            "https://googlevideo.com.evil.example.com/x",
+        ];
+        for raw in cases {
+            assert!(guard_shape(raw).is_err(), "{raw}");
         }
     }
 }

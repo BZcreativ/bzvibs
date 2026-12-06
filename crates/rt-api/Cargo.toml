@@ -12,5 +12,9 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt", "time"] }
 tungstenite.workspace = true
 url = "2"
-winreg.workspace = true
 ytmapi-rs = "0.3"
+
+# The default-browser registry probe (the one-click sign-in) exists on
+# Windows only; elsewhere the caller falls back to standard paths.
+[target.'cfg(windows)'.dependencies]
+winreg.workspace = true

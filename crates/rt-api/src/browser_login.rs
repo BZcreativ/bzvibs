@@ -80,6 +80,7 @@ fn login_profile_dir() -> Result<PathBuf, String> {
 
 /// The ProgId of the user's default HTTPS browser, if the registry
 /// offers one. `ChromeHTML…` means Chrome, `MSEdgeHTM…` means Edge.
+#[cfg(windows)]
 fn default_browser_progid() -> Option<String> {
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
@@ -90,6 +91,13 @@ fn default_browser_progid() -> Option<String> {
         )
         .ok()?;
     key.get_value::<String, _>("ProgId").ok()
+}
+
+/// No registry off Windows: the caller's fallbacks (standard install
+/// locations, then the missing-browser message) take over.
+#[cfg(not(windows))]
+fn default_browser_progid() -> Option<String> {
+    None
 }
 
 /// Chromium's cookie database inside a profile. The value blobs are
