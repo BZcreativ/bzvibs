@@ -7,9 +7,7 @@
 use crate::queue::{AdvanceOutcome, RepeatMode, TrackQueue};
 use rt_api::Track;
 use rt_audio::{Player, decode, linear_resample};
-use rt_stream::{
-    FetchError, ResolvedStream, StreamResolver, VideoId, YtDlpResolver, fetch_full,
-};
+use rt_stream::{FetchError, ResolvedStream, StreamResolver, VideoId, YtDlpResolver, fetch_full};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
@@ -134,6 +132,10 @@ pub struct Status {
     pub queue_index: usize,
     pub volume_milli: u32,
     pub error: Option<String>,
+    /// Grows every time the engine raises a new error: the UI shows each
+    /// one once, so a dismissed banner stays dismissed while retries of
+    /// the same failure do not re-raise it.
+    pub error_seq: u64,
     /// The queue's tracks in list order, and the play order as indices into
     /// them. Shared, so the per-tick clone stays cheap; the session saver
     /// reads the whole queue from here.
@@ -159,6 +161,7 @@ impl Default for Status {
             queue_index: 0,
             volume_milli: 1000,
             error: None,
+            error_seq: 0,
             queue: Arc::from(Vec::new()),
             order: Arc::from(Vec::new()),
             notice: None,
@@ -357,9 +360,13 @@ fn resume_position(position_secs: f64, duration_secs: f64) -> f64 {
     }
 }
 
-/// Whether a loader failure means the video is gone for good, so its turn
-/// need not ask again. Anything else — the network, the resolver — may
-/// pass next time.
+/// Whether a loader failure means the video is gone for good — or behind
+/// a sign-in wall ("Sign in to confirm you're not a bot", age checks) —
+/// so its turn need not ask again: retrying an anonymous resolve cannot
+/// clear a wall, and without the retry the feeder stops re-picking the
+/// same doomed track. Anything else — the network, the resolver — may
+/// pass next time. (The resolver presents the session cookie, so the
+/// walls are rare; this is the graceful path when they still happen.)
 fn is_unavailable(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     [
@@ -368,7 +375,7 @@ fn is_unavailable(error: &str) -> bool {
         "removed",
         "does not exist",
         "not exist",
-        "confirm your age",
+        "sign in to confirm",
         "age-restricted",
         "has been terminated",
     ]
@@ -439,8 +446,7 @@ impl Engine {
             return;
         }
         let live = LiveLoad::new();
-        self.pending
-            .insert(track.video_id.clone(), live.clone());
+        self.pending.insert(track.video_id.clone(), live.clone());
         let _ = self.jobs.send((
             track.video_id.clone(),
             self.layout.rate,
@@ -596,6 +602,11 @@ impl Engine {
         if let Ok(mut s) = self.status.lock() {
             s.transport = TransportState::Stopped;
             s.error = reason.map(str::to_string);
+            // A fresh reason is a new error for the UI's once-per-error
+            // banner; clearing (None) is not one.
+            if reason.is_some() {
+                s.error_seq = s.error_seq.wrapping_add(1);
+            }
             s.load_progress = None;
             if reason.is_none() {
                 s.position_secs = 0.0;
@@ -853,6 +864,7 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
         Err(e) => {
             if let Ok(mut s) = status.lock() {
                 s.error = Some(format!("output device: {e}"));
+                s.error_seq = s.error_seq.wrapping_add(1);
             }
             let _ = boot.send(BootInfo {
                 eq: None,
@@ -895,15 +907,16 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
             while let Ok((video_id, rate, channels, itx, live)) = job_rx.recv() {
                 let msg = match VideoId::parse(&video_id) {
                     Ok(id) => {
-                        let resolver = YtDlpResolver;
+                        // The signed-in session is offered as the resolve
+                        // fallback: anonymous first (the default clients
+                        // still serve direct URLs), then the session when
+                        // YouTube's bot wall answers instead.
+                        let resolver = YtDlpResolver {
+                            cookie_path: rt_api::oauth::resolver_cookie_file(),
+                        };
                         let cache_dir = rt_config::resolve_cache::resolve_dir();
                         match rt.block_on(load_track(
-                            &resolver,
-                            &id,
-                            rate,
-                            channels,
-                            &live,
-                            &cache_dir,
+                            &resolver, &id, rate, channels, &live, &cache_dir,
                         )) {
                             Ok(samples) => Internal::Loaded {
                                 video_id: id.as_str().to_string(),
@@ -995,18 +1008,17 @@ async fn load_track<R: StreamResolver>(
             resolved
         };
         live.set_stage(LoadStage::Fetching);
-        let mut err = match fetch_full(&resolved, |done, total| live.set_progress(done, total)).await
-        {
-            Ok(bytes) => return decode_to_device(bytes, device_rate, device_channels, live),
-            Err(e) => e,
-        };
+        let mut err =
+            match fetch_full(&resolved, |done, total| live.set_progress(done, total)).await {
+                Ok(bytes) => return decode_to_device(bytes, device_rate, device_channels, live),
+                Err(e) => e,
+            };
         // One same-URL retry for a dropped connection. Anything pointing at
         // the URL itself — a stale 403, a truncation, a refused redirect —
         // goes straight to a fresh resolve next round.
         if matches!(err, FetchError::Http(_)) {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            err = match fetch_full(&resolved, |done, total| live.set_progress(done, total)).await
-            {
+            err = match fetch_full(&resolved, |done, total| live.set_progress(done, total)).await {
                 Ok(bytes) => return decode_to_device(bytes, device_rate, device_channels, live),
                 Err(e) => e,
             };
@@ -1159,7 +1171,13 @@ mod tests {
         assert!(is_unavailable(
             "ERROR: Video unavailable. This video contains content from X, who has blocked it"
         ));
+        // Sign-in walls are terminal for the session too: the sanitized
+        // bot-check message the resolver actually produces. Retrying an
+        // anonymous resolve used to re-pick the same track forever.
         assert!(is_unavailable("ERROR: Sign in to confirm your age"));
+        assert!(is_unavailable(
+            "yt-dlp failed: ERROR: [youtube] 0am_BfODDvc: Sign in to confirm you\u{2019}re not a bot."
+        ));
         // The network and the resolver itself get another chance.
         assert!(!is_unavailable("error sending request for url"));
         assert!(!is_unavailable(
@@ -1290,12 +1308,8 @@ mod tests {
             calls: std::sync::atomic::AtomicUsize::new(0),
         };
         let url = "https://rr1---sn-y.googlevideo.com/videoplayback?itag=140";
-        rt_config::resolve_cache::store_resolve_to(
-            &dir,
-            "dQw4w9WgXcQ",
-            &stored_entry(url, NOW),
-        )
-        .unwrap();
+        rt_config::resolve_cache::store_resolve_to(&dir, "dQw4w9WgXcQ", &stored_entry(url, NOW))
+            .unwrap();
         let resolved = obtain_resolved_with(&resolver, "dQw4w9WgXcQ", &dir, NOW + 1)
             .await
             .unwrap();

@@ -407,6 +407,15 @@ pub struct BzvibsApp {
     pub toasts: Vec<Toast>,
     /// The engine notice last shown; notices are counted, so each shows once.
     last_notice: u64,
+    /// Errors raised by the UI itself (search, sign-in, prefs…). Kept
+    /// apart from the engine's status because the tick copy of that
+    /// status used to wipe them within one frame.
+    pub ui_error: Option<String>,
+    /// The engine's error_seq last seen; a new number is a new error.
+    last_error_seq: u64,
+    /// True once this engine error has been dismissed, so its retries do
+    /// not re-raise the banner.
+    engine_error_dismissed: bool,
     /// Ticks since launch: drives the indeterminate loading pulse.
     tick_no: u64,
     checkpoint: Checkpoint,
@@ -484,6 +493,9 @@ impl Default for BzvibsApp {
             unavailable: HashSet::new(),
             toasts: Vec::new(),
             last_notice: 0,
+            ui_error: None,
+            last_error_seq: 0,
+            engine_error_dismissed: false,
             tick_no: 0,
             checkpoint: Checkpoint::new(),
             pending_resume: None,
@@ -824,7 +836,7 @@ impl BzvibsApp {
         self.auth_session = None;
         self.authed = Some(client.clone());
         self.auth = AuthState::SignedIn { playlists };
-        self.status.error = None;
+        self.ui_error = None;
         // Prime the hearts once a run, and only when nothing is cached: the
         // liked pages say which tracks are liked for free.
         let mut tasks = Vec::new();
@@ -1178,7 +1190,7 @@ impl BzvibsApp {
             }
             Message::SearchDone(generation, Err(e)) => {
                 if generation == self.list.generation {
-                    self.status.error = Some(format!("search: {e}"));
+                    self.ui_error = Some(format!("search: {e}"));
                 }
             }
             Message::PlaylistClicked(id) => {
@@ -1211,7 +1223,7 @@ impl BzvibsApp {
                 }
                 Err(e) => {
                     if self.list.page_failed(generation) {
-                        self.status.error = Some(format!("playlist: {e}"));
+                        self.ui_error = Some(format!("playlist: {e}"));
                     }
                 }
             },
@@ -1483,7 +1495,7 @@ impl BzvibsApp {
                 self.auth_advanced = false;
                 self.auth_setup = None;
                 self.browser_cookie = None;
-                self.status.error = None;
+                self.ui_error = None;
                 self.auth_loading = true;
                 return Task::perform(
                     async move { rt_api::browser_login::open_login_browser().map(Arc::new) },
@@ -1505,7 +1517,7 @@ impl BzvibsApp {
             Message::BrowserLoginLaunched(Err(e)) => {
                 eprintln!("[auth] login browser failed: {e}");
                 self.auth_loading = false;
-                self.status.error = Some(e);
+                self.ui_error = Some(e);
             }
             Message::BrowserLoginCookie(Ok(cookie)) => {
                 // The wait loop only returns once SAPISID is in the jar,
@@ -1518,7 +1530,7 @@ impl BzvibsApp {
                 eprintln!("[auth] one-click sign-in failed: {e}");
                 self.login_browser = None;
                 self.auth_loading = false;
-                self.status.error = Some(e);
+                self.ui_error = Some(e);
             }
             Message::BrowserLoginCancelled => {
                 if let Some(browser) = self.login_browser.take() {
@@ -1552,15 +1564,15 @@ impl BzvibsApp {
             Message::BrowserSignInPressed => {
                 let raw = self.browser_cookie.clone().unwrap_or_default();
                 let Some(cookie) = rt_api::extract_cookie(&raw) else {
-                    self.status.error = Some("paste the cookie header first".to_string());
+                    self.ui_error = Some("paste the cookie header first".to_string());
                     return Task::none();
                 };
                 if let Err(e) = rt_api::validate_cookie(&cookie) {
-                    self.status.error = Some(e);
+                    self.ui_error = Some(e);
                     return Task::none();
                 }
                 self.auth_loading = true;
-                self.status.error = None;
+                self.ui_error = None;
                 return self.connect_with_cookie(cookie);
             }
             Message::BrowserSignInDone(Ok((client, playlists))) => {
@@ -1569,7 +1581,7 @@ impl BzvibsApp {
             Message::BrowserSignInDone(Err(e)) => {
                 eprintln!("[auth] browser sign-in failed: {e}");
                 self.auth_loading = false;
-                self.status.error = Some(format!("sign-in: {e}"));
+                self.ui_error = Some(format!("sign-in: {e}"));
             }
             Message::OauthIdChanged(v) => {
                 if let Some((id, _)) = &mut self.auth_setup {
@@ -1597,14 +1609,14 @@ impl BzvibsApp {
                         let secret = secret.trim().to_string();
                         self.auth_setup = None;
                         self.auth_loading = true;
-                        self.status.error = None;
+                        self.ui_error = None;
                         return Task::perform(
                             async move { rt_api::begin_sign_in(id, secret).await.map(Arc::new) },
                             Message::AuthSessionArrived,
                         );
                     }
                     Err(e) => {
-                        self.status.error = Some(format!("credential store: {e}"));
+                        self.ui_error = Some(format!("credential store: {e}"));
                     }
                 }
             }
@@ -1634,7 +1646,7 @@ impl BzvibsApp {
                 // console for capture.
                 eprintln!("[auth] sign-in start failed: {e}");
                 self.auth_loading = false;
-                self.status.error = Some(e);
+                self.ui_error = Some(e);
             }
             Message::AuthCompleted(Ok((client, playlists))) => {
                 return self.signed_in(client, playlists);
@@ -1643,11 +1655,11 @@ impl BzvibsApp {
                 eprintln!("[auth] sign-in failed: {e}");
                 self.auth_loading = false;
                 self.signed_out();
-                self.status.error = Some(format!("sign-in: {e}"));
+                self.ui_error = Some(format!("sign-in: {e}"));
             }
             Message::AuthDisconnectPressed => {
                 if let Err(e) = rt_api::clear_token() {
-                    self.status.error = Some(format!("disconnect: {e}"));
+                    self.ui_error = Some(format!("disconnect: {e}"));
                 }
                 // Drop whichever credential was in use.
                 rt_api::clear_browser_cookie();
@@ -1684,11 +1696,11 @@ impl BzvibsApp {
                     .trim()
                     .to_string();
                 if name.is_empty() {
-                    self.status.error = Some("playlist name cannot be empty".to_string());
+                    self.ui_error = Some("playlist name cannot be empty".to_string());
                     return Task::none();
                 }
                 let Some(client) = self.authed.clone() else {
-                    self.status.error = Some("sign in with Google to create playlists".to_string());
+                    self.ui_error = Some("sign in with Google to create playlists".to_string());
                     return Task::none();
                 };
                 return Task::perform(
@@ -1717,7 +1729,7 @@ impl BzvibsApp {
                 }
             }
             Message::NewPlaylistCreated(Err(e)) => {
-                self.status.error = Some(format!("create playlist: {e}"));
+                self.ui_error = Some(format!("create playlist: {e}"));
             }
             Message::KeyPressed(key, modifiers) => {
                 use shortcuts::Shortcut;
@@ -1767,7 +1779,14 @@ impl BzvibsApp {
                 }
             }
             Message::HelpToggled => self.help_open = !self.help_open,
-            Message::ErrorDismissed => self.status.error = None,
+            // Dismiss covers both error sources: this engine error's
+            // retries stay quiet (its seq is already seen), and a UI
+            // error is simply gone.
+            Message::ErrorDismissed => {
+                self.engine_error_dismissed = true;
+                self.ui_error = None;
+                self.ui_error = None;
+            }
             Message::TrackClicked(i) => {
                 let Some(track) = self.list.tracks.get(i) else {
                     return Task::none();
@@ -1790,7 +1809,18 @@ impl BzvibsApp {
                 let mut tasks: Vec<Task<Message>> = Vec::new();
                 self.tick_no = self.tick_no.wrapping_add(1);
                 if let Some(player) = &self.player {
-                    self.status = player.status();
+                    let st = player.status();
+                    // A fresh engine error number is a new error: it
+                    // un-dismisses. Retries of the one already dismissed
+                    // carry the same number and stay quiet.
+                    if st.error_seq != self.last_error_seq {
+                        self.last_error_seq = st.error_seq;
+                        self.engine_error_dismissed = false;
+                    }
+                    self.status = st;
+                    if self.engine_error_dismissed {
+                        self.status.error = None;
+                    }
                 }
                 // Something the engine did on its own: show it once.
                 if let Some((seq, notice)) = self.status.notice.clone()
@@ -2020,19 +2050,19 @@ impl BzvibsApp {
             Message::PrefsFontChanged(f) => {
                 self.prefs.font = f;
                 if let Err(e) = rt_config::ui_prefs::store(&self.prefs) {
-                    self.status.error = Some(format!("prefs save: {e}"));
+                    self.ui_error = Some(format!("prefs save: {e}"));
                 }
             }
             Message::PrefsTextSizeChanged(s) => {
                 self.prefs.text_size = s;
                 if let Err(e) = rt_config::ui_prefs::store(&self.prefs) {
-                    self.status.error = Some(format!("prefs save: {e}"));
+                    self.ui_error = Some(format!("prefs save: {e}"));
                 }
             }
             Message::PrefsAutoResumeChanged(on) => {
                 self.prefs.auto_resume = on;
                 if let Err(e) = rt_config::ui_prefs::store(&self.prefs) {
-                    self.status.error = Some(format!("prefs save: {e}"));
+                    self.ui_error = Some(format!("prefs save: {e}"));
                 }
             }
             Message::EqGainChanged(i, v) => {
@@ -2078,7 +2108,7 @@ impl BzvibsApp {
                         self.eq.preset_name = preset.name.clone();
                         self.eq.user_presets = rt_config::list_user();
                     }
-                    Err(e) => self.status.error = Some(format!("preset save: {e}")),
+                    Err(e) => self.ui_error = Some(format!("preset save: {e}")),
                 }
             }
             Message::EqResetPressed => {
@@ -2100,10 +2130,10 @@ impl BzvibsApp {
                             self.eq.preset_name = p.name.clone();
                             self.eq.user_presets = rt_config::list_user();
                         }
-                        Err(e) => self.status.error = Some(format!("preset rename: {e}")),
+                        Err(e) => self.ui_error = Some(format!("preset rename: {e}")),
                     }
                 } else {
-                    self.status.error = Some("only your own presets can be renamed".to_string());
+                    self.ui_error = Some("only your own presets can be renamed".to_string());
                 }
             }
             Message::EqDeletePressed => {
@@ -2111,14 +2141,14 @@ impl BzvibsApp {
                 let is_user_preset = self.eq.user_presets.iter().any(|p| p.name == old);
                 if is_user_preset {
                     if let Err(e) = rt_config::delete_from(&rt_config::presets_dir(), &old) {
-                        self.status.error = Some(format!("preset delete: {e}"));
+                        self.ui_error = Some(format!("preset delete: {e}"));
                     }
                     self.eq.user_presets = rt_config::list_user();
                     if self.eq.preset_name == old {
                         self.eq.preset_name = "Flat".into();
                     }
                 } else {
-                    self.status.error = Some("only your own presets can be deleted".to_string());
+                    self.ui_error = Some("only your own presets can be deleted".to_string());
                 }
             }
             Message::Noop => {}

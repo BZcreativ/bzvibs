@@ -1730,11 +1730,25 @@ pub fn view(app: &BzvibsApp) -> Element<'static, Message> {
 
     // Global error banner: errors used to render only inside the Home
     // stage, so a failed sign-in on the Library page looked like nothing
-    // happened at all.
-    let banner: Element<'static, Message> = match &app.status.error {
+    // happened at all. Both sources surface here — the engine's
+    // (sequence-gated, so a dismissed one stays dismissed) and the UI's
+    // own.
+    let banner: Element<'static, Message> = match app
+        .status
+        .error
+        .as_deref()
+        .or(app.ui_error.as_deref())
+        .map(friendly_error)
+    {
         Some(err) => container(
+            // Fill-width text wraps instead of pushing the dismiss
+            // button off the right edge; the button keeps its natural
+            // size.
             row![
-                text(format!("⚠ {err}")).size(11).color(p.bg_base),
+                text(format!("⚠ {err}"))
+                    .size(11)
+                    .color(p.bg_base)
+                    .width(Fill),
                 button(text("dismiss".to_string()).size(10))
                     .on_press(Message::ErrorDismissed)
                     .padding([2, 8])
@@ -1748,6 +1762,7 @@ pub fn view(app: &BzvibsApp) -> Element<'static, Message> {
                         ..button::Style::default()
                     }),
             ]
+            .align_y(Alignment::Center)
             .spacing(12)
             .padding([6, 14]),
         )
@@ -1810,4 +1825,84 @@ pub fn view(app: &BzvibsApp) -> Element<'static, Message> {
         ..container::Style::default()
     })
     .into()
+}
+
+/// The banner copy for a failure: the known resolver shapes get one human
+/// sentence apiece, and anything else keeps the raw text — bounded,
+/// because the console already carries it whole and the banner must stay
+/// a glanceable height.
+fn friendly_error(raw: &str) -> String {
+    const MAX_CHARS: usize = 240;
+    let lower = raw.to_ascii_lowercase();
+    // The age wall is checked before the sign-in wall: "Sign in to
+    // confirm your age" contains the sign-in shape, but its fix is the
+    // more specific account advice.
+    if lower.contains("private video") {
+        "This track is private on YouTube.".to_string()
+    } else if lower.contains("unavailable")
+        || lower.contains("is not available")
+        || lower.contains("has been terminated")
+        || lower.contains("does not exist")
+    {
+        "This track is no longer available on YouTube.".to_string()
+    } else if lower.contains("age-restricted") || lower.contains("confirm your age") {
+        "This track is age-restricted \u{2014} sign in with an account that can view it."
+            .to_string()
+    } else if lower.contains("not a bot") || lower.contains("sign in to confirm") {
+        "YouTube wants proof you\u{2019}re human. Connect your Google account in \
+         Settings, then try the track again."
+            .to_string()
+    } else if lower.contains("timed out") {
+        "Resolving the stream timed out \u{2014} try again.".to_string()
+    } else if raw.chars().count() <= MAX_CHARS {
+        raw.to_string()
+    } else {
+        format!(
+            "{}\u{2026}",
+            raw.chars().take(MAX_CHARS).collect::<String>()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::friendly_error;
+
+    #[test]
+    fn known_resolver_shapes_get_one_human_sentence() {
+        // The sanitized bot-check line the resolver produces.
+        let bot = "ERROR: [youtube] 0am_BfODDvc: Sign in to confirm you\u{2019}re not a bot. \
+                   Use --cookies-from-browser or --cookies for the authentication.";
+        assert!(friendly_error(bot).starts_with("YouTube wants proof"));
+        assert_eq!(
+            friendly_error("ERROR: [youtube] x: Private video. Sign in if you have access"),
+            "This track is private on YouTube."
+        );
+        assert_eq!(
+            friendly_error("yt-dlp failed: ERROR: [youtube] a: This video is unavailable"),
+            "This track is no longer available on YouTube."
+        );
+        assert!(
+            friendly_error("ERROR: Sign in to confirm your age")
+                .starts_with("This track is age-restricted")
+        );
+        assert!(
+            friendly_error("yt-dlp failed: timed out waiting for the process")
+                .starts_with("Resolving the stream timed out")
+        );
+    }
+
+    #[test]
+    fn unknown_errors_keep_the_raw_text_bounded() {
+        let short = "search: something odd";
+        assert_eq!(friendly_error(short), short);
+        let long = "x".repeat(600);
+        let shown = friendly_error(&long);
+        assert!(
+            shown.chars().count() == 240 + 1,
+            "{}",
+            shown.chars().count()
+        );
+        assert!(shown.ends_with('\u{2026}'));
+    }
 }

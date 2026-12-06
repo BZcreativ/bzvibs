@@ -31,6 +31,29 @@ pub enum ResolveError {
     Guard(#[from] rt_api::GuardError),
 }
 
+/// The stderr a user should see. Batch-file mode (`--batch-file -`) makes
+/// yt-dlp announce its stdin housekeeping on every run ("Reading URLs from
+/// STDIN - EOF (Ctrl+Z) to end:"), which used to ride along with the
+/// actual diagnosis into the error banner. The `ERROR:` lines are the
+/// diagnosis; keep those when present, otherwise whatever output remains.
+fn user_facing_stderr(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("Reading URLs from STDIN"))
+        .collect();
+    let errors: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("ERROR:"))
+        .collect();
+    if errors.is_empty() {
+        lines.join("\n")
+    } else {
+        errors.join("\n")
+    }
+}
+
 // One implementation today, never used as a dyn object. Desugared with a
 // Send bound so futures can cross into the UI runtime in PR-7.
 pub trait StreamResolver {
@@ -42,14 +65,27 @@ pub trait StreamResolver {
 
 /// Resolves itag 140 (audio-only m4a, decodable by symphonia) via yt-dlp.
 /// The binary is found through PATH (or the working directory on Windows).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct YtDlpResolver;
+///
+/// `cookie_path`, when set, is the signed-in session (see rt-api's
+/// resolver cookie file) offered as the **fallback**: the resolve runs
+/// anonymously first, because presenting a cookie switches yt-dlp onto
+/// the cookie-capable web-family clients, which for some accounts are
+/// currently SABR-walled — YouTube answers them with formats that carry
+/// no direct URL at all (yt-dlp issue 12482, observed live 2026-12-06).
+/// The anonymous default clients still serve itag 140; when they meet
+/// the bot-check wall instead ("Sign in to confirm you're not a bot"),
+/// the session is exactly what can answer it, so the resolve is retried
+/// with the cookie.
+#[derive(Debug, Clone, Default)]
+pub struct YtDlpResolver {
+    pub cookie_path: Option<std::path::PathBuf>,
+}
 
 impl YtDlpResolver {
     /// Cheap availability probe: an empty batch still runs the binary, so
     /// a spawn error means yt-dlp is missing while any output means present.
     pub async fn is_available(&self) -> bool {
-        proc::run_with_stdin_line("").await.is_ok()
+        proc::run_with_stdin_line("", None).await.is_ok()
     }
 }
 
@@ -118,22 +154,49 @@ fn parse_resolved(stdout: &str) -> Result<(url::Url, Vec<(String, String)>), Res
     Ok((url, Vec::new()))
 }
 
+/// Parse and guard a successful resolver run into a fetchable stream.
+fn into_resolved(output: &std::process::Output) -> Result<ResolvedStream, ResolveError> {
+    let (raw, headers) = parse_resolved(&String::from_utf8_lossy(&output.stdout))?;
+    let guarded = guard(raw.as_str())?;
+    Ok(ResolvedStream {
+        url: guarded,
+        headers,
+    })
+}
+
+/// The wall text that a signed-in session exists to answer.
+fn is_bot_wall(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("sign in to confirm")
+}
+
 impl StreamResolver for YtDlpResolver {
     async fn resolve(&self, id: &VideoId) -> Result<ResolvedStream, ResolveError> {
-        let output = proc::run_with_stdin_line(&id.watch_url())
+        // Anonymous first (see the struct's docs): the cookie-capable
+        // clients are SABR-walled for some accounts, the anonymous
+        // defaults are not.
+        let output = proc::run_with_stdin_line(&id.watch_url(), None)
             .await
             .map_err(|e| ResolveError::NotRunnable(e.to_string()))?;
         if !output.status.success() {
-            return Err(ResolveError::YtDlp(
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ));
+            let stderr = user_facing_stderr(&String::from_utf8_lossy(&output.stderr));
+            // The bot wall is the one failure the session can clear:
+            // retry once, authenticated, before this track is given up.
+            if let Some(cookie) = self.cookie_path.as_deref()
+                && is_bot_wall(&stderr)
+            {
+                let authed = proc::run_with_stdin_line(&id.watch_url(), Some(cookie))
+                    .await
+                    .map_err(|e| ResolveError::NotRunnable(e.to_string()))?;
+                if !authed.status.success() {
+                    return Err(ResolveError::YtDlp(user_facing_stderr(
+                        &String::from_utf8_lossy(&authed.stderr),
+                    )));
+                }
+                return into_resolved(&authed);
+            }
+            return Err(ResolveError::YtDlp(stderr));
         }
-        let (raw, headers) = parse_resolved(&String::from_utf8_lossy(&output.stdout))?;
-        let guarded = guard(raw.as_str())?;
-        Ok(ResolvedStream {
-            url: guarded,
-            headers,
-        })
+        into_resolved(&output)
     }
 }
 
@@ -189,6 +252,57 @@ mod tests {
         assert!(matches!(
             parse_resolved("   \n"),
             Err(ResolveError::EmptyOutput)
+        ));
+    }
+
+    #[test]
+    fn stdin_housekeeping_is_stripped_from_stderr() {
+        // What yt-dlp actually writes on a bot-check failure in batch mode.
+        let stderr = "Reading URLs from STDIN - EOF (Ctrl+Z) to end:\r\n\
+                      ERROR: [youtube] 0am_BfODDvc: Sign in to confirm you\u{2019}re not a bot.\r\n";
+        assert_eq!(
+            user_facing_stderr(stderr),
+            "ERROR: [youtube] 0am_BfODDvc: Sign in to confirm you\u{2019}re not a bot."
+        );
+    }
+
+    #[test]
+    fn stderr_without_error_lines_keeps_the_rest() {
+        let stderr = "Reading URLs from STDIN - EOF (Ctrl+Z) to end:\nno such option: -z\n";
+        assert_eq!(user_facing_stderr(stderr), "no such option: -z");
+    }
+
+    #[test]
+    fn multiple_error_lines_all_survive() {
+        let stderr = "Reading URLs from STDIN - EOF (Ctrl+Z) to end:\n\
+                      ERROR: [youtube] a: gone\n\
+                      ERROR: [youtube] b: gone\n";
+        assert_eq!(
+            user_facing_stderr(stderr),
+            "ERROR: [youtube] a: gone\nERROR: [youtube] b: gone"
+        );
+    }
+
+    #[test]
+    fn only_the_bot_wall_qualifies_for_the_authenticated_retry() {
+        // The wall itself, in the wording the anonymous run produces.
+        assert!(is_bot_wall(
+            "ERROR: [youtube] 0am_BfODDvc: Sign in to confirm you\u{2019}re not a bot."
+        ));
+        // An age check is also answered by a session, and shares the shape.
+        assert!(is_bot_wall(
+            "ERROR: [youtube] a: Sign in to confirm your age"
+        ));
+        // Dead videos and resolver trouble are not: re-running them with
+        // the session would only double the failure latency.
+        assert!(!is_bot_wall(
+            "ERROR: [youtube] a: This video is not available"
+        ));
+        assert!(!is_bot_wall(
+            "ERROR: [youtube] a: Requested format is not available."
+        ));
+        assert!(!is_bot_wall(
+            "yt-dlp failed: timed out waiting for the process"
         ));
     }
 }

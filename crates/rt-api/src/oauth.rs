@@ -546,15 +546,190 @@ fn load_cookie_parts() -> Option<String> {
     (!joined.is_empty()).then_some(joined)
 }
 
+// ---------- resolver cookie file (yt-dlp --cookies) ----------
+
+/// The far-future expiry stamped into the resolver cookie file: yt-dlp
+/// drops expired lines, and these session cookies stay alive as long as
+/// the session does.
+const RESOLVER_COOKIE_EXPIRY: u64 = 4_102_444_800; // 2100-01-01 UTC
+
+/// The session cookie header as a Netscape-format cookie file for the
+/// stream resolver (`yt-dlp --cookies`). A value carrying a control
+/// character (a corrupted paste) is skipped rather than allowed to
+/// corrupt a line.
+fn netscape_cookie_file(header: &str) -> String {
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    for part in header.split(';') {
+        let Some((name, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() || value.is_empty() || value.chars().any(char::is_control) {
+            continue;
+        }
+        out.push_str(&format!(
+            ".youtube.com\tTRUE\t/\tTRUE\t{RESOLVER_COOKIE_EXPIRY}\t{name}\t{value}\n"
+        ));
+    }
+    out
+}
+
+/// Where the resolver cookie file lives, next to the fallback cookie file.
+fn resolver_cookie_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|base| base.join("bzvibs").join("resolver-cookies.txt"))
+}
+
+/// Refresh the Netscape cookie file the stream resolver authenticates
+/// with, straight from the stored session. Called per resolve, so a
+/// re-sign-in is picked up with no invalidation plumbing. `None` when
+/// there is no session — any stale file from a since-disconnected
+/// account is removed, so the resolver never presents a dead cookie. The
+/// file lives user-profile-local (per-account ACL) and carries the same
+/// session credential the fallback file already may, so it is no new
+/// exposure.
+pub fn resolver_cookie_file() -> Option<std::path::PathBuf> {
+    let path = resolver_cookie_path()?;
+    match load_browser_cookie() {
+        Some(cookie) => {
+            let content = netscape_cookie_file(&cookie);
+            // Rewrite only on drift: a resolve happens per track load,
+            // and the common case must stay a stat, not a write.
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&path, content).ok()?;
+            }
+            Some(path)
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+            None
+        }
+    }
+}
+
+// ---------- fallback cookie file (DPAPI-encrypted on Windows) ----------
+
 /// Fallback store for the session cookie when the OS credential store
-/// rejects it: `%LOCALAPPDATA%\bzvibs\session-cookie.txt`. The user
+/// rejects it: `%LOCALAPPDATA%\bzvibs\session-cookie.bin`. The user
 /// profile directory is per-account and ACL-protected by Windows, which
 /// is a weaker guarantee than the credential manager but an honest one
-/// for a session credential that must not be lost to a storage limit.
+/// for a session credential that must not be lost to a storage limit —
+/// and on Windows the bytes in it are a DPAPI blob, decryptable only by
+/// this user's profile.
 fn cookie_file() -> Option<std::path::PathBuf> {
+    let name = if cfg!(windows) {
+        "session-cookie.bin"
+    } else {
+        "session-cookie.txt"
+    };
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|base| base.join("bzvibs").join(name))
+}
+
+/// The plaintext file older builds wrote. Read only to migrate away
+/// from; cleared on disconnect.
+#[cfg(windows)]
+fn legacy_cookie_file() -> Option<std::path::PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .map(|base| base.join("bzvibs").join("session-cookie.txt"))
+}
+
+/// On non-Windows the primary fallback file is the plaintext file; there
+/// is no legacy split.
+#[cfg(not(windows))]
+fn legacy_cookie_file() -> Option<std::path::PathBuf> {
+    cookie_file()
+}
+
+/// DPAPI (CryptProtectData): the blob decrypts only for this Windows
+/// user. No extra entropy — the credential is usable by this profile's
+/// own processes, which is what the credential store would have given.
+#[cfg(windows)]
+fn dpapi_protect(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptProtectData};
+    unsafe {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr().cast_mut(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        if CryptProtectData(
+            &input,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            &mut output,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let out = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let _ = LocalFree(output.pbData.cast());
+        Ok(out)
+    }
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(blob: &[u8]) -> std::io::Result<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptUnprotectData};
+    unsafe {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: blob.len() as u32,
+            pbData: blob.as_ptr().cast_mut(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        if CryptUnprotectData(
+            &input,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            &mut output,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let out = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let _ = LocalFree(output.pbData.cast());
+        Ok(out)
+    }
+}
+
+/// Write the fallback file: DPAPI-encrypted on Windows, plaintext
+/// elsewhere.
+fn write_cookie_fallback(cookie: &str) -> std::io::Result<std::path::PathBuf> {
+    let path = cookie_file().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "no local app data directory")
+    })?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(windows)]
+    {
+        std::fs::write(&path, dpapi_protect(cookie.as_bytes())?)?;
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::write(&path, cookie)?;
+    }
+    Ok(path)
 }
 
 /// Persist a browser cookie header so the session restores on next
@@ -572,16 +747,12 @@ pub fn store_browser_cookie(cookie: &str) -> Result<(), StoreError> {
     match store_cookie_parts(&split_cookie(&trimmed)) {
         Ok(()) => {
             let _ = std::fs::remove_file(cookie_file().unwrap_or_default());
+            let _ = std::fs::remove_file(legacy_cookie_file().unwrap_or_default());
             Ok(())
         }
         Err(e) => {
             clear_cookie_parts();
-            let path = cookie_file()
-                .ok_or_else(|| StoreError::Custom("no local app data directory".to_string()))?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, &trimmed)?;
+            let path = write_cookie_fallback(&trimmed)?;
             eprintln!(
                 "[auth] credential store refused the cookie ({e}); using {path_display}",
                 path_display = path.display()
@@ -604,12 +775,30 @@ pub fn load_browser_cookie() -> Option<String> {
     {
         return Some(cookie);
     }
-    // A cookie in the fallback file (the credential store refused it
-    // whole): try the slices again — they fit — and only leave the file
-    // behind when the store still says no.
-    let path = cookie_file()?;
-    let cookie = std::fs::read_to_string(&path).ok()?;
-    let cookie = cookie.trim().to_string();
+    // This build's fallback file (the credential store refused the
+    // cookie whole): a DPAPI blob on Windows. Try the slices again —
+    // they fit — and only leave the file behind when the store still
+    // says no. A missing blob must not short-circuit the legacy
+    // plaintext migration below, so the file's absence is a normal
+    // branch here, not an early return.
+    #[cfg(windows)]
+    if let Some(path) = cookie_file()
+        && let Ok(blob) = std::fs::read(&path)
+        && let Ok(bytes) = dpapi_unprotect(&blob)
+        && let Ok(cookie) = String::from_utf8(bytes)
+    {
+        let cookie = cookie.trim().to_string();
+        if !cookie.is_empty() {
+            if store_cookie_parts(&split_cookie(&cookie)).is_ok() {
+                let _ = std::fs::remove_file(&path);
+            }
+            return Some(cookie);
+        }
+    }
+    // A plaintext file from an older build: migrate out of it the same
+    // way.
+    let path = legacy_cookie_file()?;
+    let cookie = std::fs::read_to_string(&path).ok()?.trim().to_string();
     if cookie.is_empty() {
         return None;
     }
@@ -625,6 +814,14 @@ pub fn clear_browser_cookie() {
         let _ = entry.delete_credential();
     }
     if let Some(path) = cookie_file() {
+        let _ = std::fs::remove_file(path);
+    }
+    // Plaintext file from an older build.
+    if let Some(path) = legacy_cookie_file() {
+        let _ = std::fs::remove_file(path);
+    }
+    // The resolver's copy authenticates nothing without a session.
+    if let Some(path) = resolver_cookie_path() {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -829,6 +1026,42 @@ mod tests {
         // Empty value and the __Secure- namesake are not a SAPISID.
         assert_eq!(parse_sapisid("SAPISID=;").as_deref(), None);
         assert_eq!(parse_sapisid("__Secure-3PAPISID=only").as_deref(), None);
+    }
+
+    #[test]
+    fn netscape_file_carries_each_cookie_as_a_seven_column_line() {
+        let file = netscape_cookie_file("SAPISID=aa/bb; __Secure-3PSID=p3");
+        let lines: Vec<&str> = file.lines().skip(1).collect();
+        assert_eq!(lines.len(), 2, "{file}");
+        for line in &lines {
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 7, "{line}");
+            assert_eq!(cols[0], ".youtube.com");
+            assert_eq!(cols[3], "TRUE");
+        }
+        assert!(file.contains("\tSAPISID\taa/bb"), "{file}");
+        assert!(file.contains("\t__Secure-3PSID\tp3"), "{file}");
+    }
+
+    #[test]
+    fn netscape_file_skips_parts_that_would_corrupt_a_line() {
+        // No '=', empty value, and a control character in the value all
+        // drop out; the header comment always stays.
+        let file = netscape_cookie_file("SAPISID=ok; broken; EMPTY=; NEWLINE=x\ny");
+        assert_eq!(file.lines().count(), 2, "{file}");
+        assert!(file.contains("\tSAPISID\tok"), "{file}");
+        assert_eq!(netscape_cookie_file(""), "# Netscape HTTP Cookie File\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_roundtrip_recovers_the_secret() {
+        // A fabricated fixture cookie, never a real credential.
+        let secret = "SAPISID=probe; __Secure-3PSID=zz";
+        let blob = dpapi_protect(secret.as_bytes()).expect("protect");
+        assert_ne!(blob, secret.as_bytes());
+        let back = dpapi_unprotect(&blob).expect("unprotect");
+        assert_eq!(back, secret.as_bytes());
     }
 
     #[test]

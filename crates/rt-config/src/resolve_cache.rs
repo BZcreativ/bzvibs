@@ -29,7 +29,10 @@ pub enum ResolveCacheError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("bad resolve file {path}: {reason}")]
-    BadFile { path: std::path::PathBuf, reason: String },
+    BadFile {
+        path: std::path::PathBuf,
+        reason: String,
+    },
     #[error("not a video id: {0}")]
     NotAVideoId(String),
 }
@@ -159,7 +162,10 @@ mod tests {
             newer.resolved_at_ms += 60_000;
             newer.url = "https://rr1---sn-y.googlevideo.com/videoplayback?itag=140".into();
             store_resolve_to(dir, "dQw4w9WgXcQ", &newer).unwrap();
-            assert_eq!(load_resolve_from(dir, "dQw4w9WgXcQ", newer.resolved_at_ms).unwrap(), newer);
+            assert_eq!(
+                load_resolve_from(dir, "dQw4w9WgXcQ", newer.resolved_at_ms).unwrap(),
+                newer
+            );
         });
     }
 

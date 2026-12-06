@@ -482,7 +482,7 @@ fn stream(video_id: &str) {
         .build()
         .expect("tokio runtime");
     rt.block_on(async {
-        let resolver = YtDlpResolver;
+        let resolver = YtDlpResolver::default();
         if !resolver.is_available().await {
             eprintln!("yt-dlp not found in PATH");
             std::process::exit(1);
@@ -653,7 +653,7 @@ fn fetch_mt(video_id: &str) {
         .build()
         .expect("runtime");
     rt.block_on(async {
-        let resolver = YtDlpResolver;
+        let resolver = YtDlpResolver::default();
         let started = Instant::now();
         let resolved = match resolver.resolve(&id).await {
             Ok(r) => r,
@@ -1097,7 +1097,7 @@ fn sync(
             }
         };
         let started = Instant::now();
-        let resolved = match YtDlpResolver.resolve(&id).await {
+        let resolved = match YtDlpResolver::default().resolve(&id).await {
             Ok(resolved) => resolved,
             Err(e) => {
                 eprintln!("resolve failed: {e}");

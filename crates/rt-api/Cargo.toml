@@ -14,7 +14,12 @@ tungstenite.workspace = true
 url = "2"
 ytmapi-rs = "0.3"
 
-# The default-browser registry probe (the one-click sign-in) exists on
-# Windows only; elsewhere the caller falls back to standard paths.
+# The default-browser registry probe (the one-click sign-in) and the
+# DPAPI-encrypted fallback cookie file exist on Windows only; elsewhere
+# the caller falls back to standard paths.
 [target.'cfg(windows)'.dependencies]
 winreg.workspace = true
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+] }
