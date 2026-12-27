@@ -79,6 +79,16 @@ impl ApiClient {
         Ok(self.ytm.get_watch_playlist_from_video_id(id).await?)
     }
 
+    /// Songs that go with a track: YouTube's radio for it, without itself.
+    pub async fn related(&self, video_id: &str) -> Result<Vec<Track>, ApiError> {
+        let radio = self.watch_playlist(video_id).await?;
+        Ok(radio
+            .into_iter()
+            .map(Track::from)
+            .filter(|track| track.video_id != video_id)
+            .collect())
+    }
+
     pub async fn lyrics_id(&self, video_id: &str) -> Result<LyricsID<'static>, ApiError> {
         let id = VideoID::from_raw(video_id.to_string());
         Ok(self.ytm.get_lyrics_id(id).await?)

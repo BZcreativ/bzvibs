@@ -2,7 +2,7 @@
 //! ytmapi-rs types.
 
 use ytmapi_rs::common::YoutubeID as _;
-use ytmapi_rs::parse::SearchResultSong;
+use ytmapi_rs::parse::{SearchResultSong, WatchPlaylistTrack};
 
 /// What kind of video a track is, by YouTube Music's own classification.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -55,6 +55,19 @@ impl From<SearchResultSong> for Track {
     }
 }
 
+impl From<WatchPlaylistTrack> for Track {
+    fn from(t: WatchPlaylistTrack) -> Self {
+        Track {
+            video_id: t.video_id.get_raw().to_string(),
+            title: t.title,
+            artist: t.author,
+            album: None,
+            duration: t.duration,
+            kind: TrackKind::Song,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +110,21 @@ mod tests {
         )
         .expect("fixture parses");
         assert!(Track::from(song).album.is_none());
+    }
+
+    #[test]
+    fn a_radio_row_maps_its_author_to_the_artist() {
+        let row: WatchPlaylistTrack = serde_json::from_str(
+            r#"{
+                "title": "Take On Me", "author": "a-ha", "duration": "4:04",
+                "thumbnails": [], "video_id": "djV11Xbc914"
+            }"#,
+        )
+        .expect("fixture parses");
+        let track = Track::from(row);
+        assert_eq!(track.video_id, "djV11Xbc914");
+        assert_eq!(track.artist, "a-ha");
+        assert_eq!(track.duration, "4:04");
     }
 
     #[test]

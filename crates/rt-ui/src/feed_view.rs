@@ -5,8 +5,9 @@
 //! (and Copy values), never the app borrow.
 
 use crate::feed_model::{self, Viewport};
+use crate::icons::Icon;
 use crate::theme::{self, Palette};
-use crate::view::{ButtonKind, pill_border, text_button};
+use crate::view::{ButtonKind, icon_button, text_button};
 use crate::{BzvibsApp, Message, Section};
 use iced::widget::image::Image;
 use iced::widget::scrollable::{Direction, Scrollbar};
@@ -202,22 +203,18 @@ fn shelf_view(
         // `<` `>` only make sense for a shelf that scrolls sideways.
         if shelf.layout == Layout::Carousel && shelf.items.len() > 1 {
             let id = feed_model::shelf_id(generation, index);
-            for (forward, glyph) in [(false, "‹"), (true, "›")] {
+            for (forward, shape) in [(false, Icon::Back), (true, Icon::Forward)] {
                 let paging = id.clone();
-                heading = heading.push(
-                    button(text(glyph).size(14))
-                        .on_press(Message::ShelfPaged {
-                            shelf: paging,
-                            forward,
-                        })
-                        .padding([2, 9])
-                        .style(move |_theme, _status| button::Style {
-                            background: Some(Background::Color(p.bg_card)),
-                            border: pill_border(p.bg_card_active),
-                            text_color: p.text,
-                            ..button::Style::default()
-                        }),
-                );
+                heading = heading.push(icon_button(
+                    p,
+                    shape,
+                    28.0,
+                    ButtonKind::Secondary,
+                    Message::ShelfPaged {
+                        shelf: paging,
+                        forward,
+                    },
+                ));
             }
         }
         shelf_column = shelf_column.push(heading);

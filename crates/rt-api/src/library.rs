@@ -31,6 +31,7 @@ fn parse_page<Q, T>(json: Json, query: &Q, first: bool) -> Result<(T, Option<Str
 where
     T: Default + ParseFromContinuable<Q>,
 {
+    let json = link_columns(json);
     // The source string only feeds ytmapi's error messages.
     let source = serde_json::to_string(&json).unwrap_or_default();
     let has_shelf = source.contains("ShelfRenderer");
@@ -56,6 +57,29 @@ where
         Err(_) if !has_shelf => Ok((T::default(), None)),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Give every list column that names a channel or an album without a page an
+/// empty link to one. ytmapi refuses the whole list over a single row that
+/// lacks it, and nothing here reads it.
+fn link_columns(json: Json) -> Json {
+    fn walk(value: &mut serde_json::Value) {
+        const NAME: &str = "/musicResponsiveListItemFlexColumnRenderer/text/runs/0";
+        if let Some(serde_json::Value::Object(name)) = value.pointer_mut(NAME) {
+            name.entry("navigationEndpoint")
+                .or_insert_with(|| serde_json::json!({ "browseEndpoint": { "browseId": "" } }));
+        }
+        match value {
+            serde_json::Value::Object(map) => map.values_mut().for_each(walk),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    let Ok(mut value) = serde_json::to_value(&json) else {
+        return json;
+    };
+    walk(&mut value);
+    serde_json::from_value(value).unwrap_or(json)
 }
 
 fn artist_line(names: impl Iterator<Item = String>) -> String {
@@ -142,7 +166,7 @@ fn track_page(items: Vec<PlaylistItem>, more: Option<String>) -> TrackPage {
 /// Playlist ids arrive two ways: browse ids from the library listing already
 /// start with `VL`, ids from anywhere else do not. The browse call needs the
 /// prefixed form.
-fn playlist_browse_id(playlist_id: &str) -> Cow<'_, str> {
+pub fn playlist_browse_id(playlist_id: &str) -> Cow<'_, str> {
     if playlist_id.starts_with("VL") {
         Cow::Borrowed(playlist_id)
     } else {
@@ -289,6 +313,27 @@ mod tests {
             page.liked_ids,
             [song.video_id.clone(), video.video_id.clone()]
         );
+    }
+
+    #[test]
+    fn rows_naming_a_channel_or_album_without_a_page_do_not_lose_the_list() {
+        fn unlink(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if map.get("text").is_some_and(serde_json::Value::is_string) {
+                        map.remove("navigationEndpoint");
+                    }
+                    map.values_mut().for_each(unlink);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(unlink),
+                _ => {}
+            }
+        }
+        let mut source = serde_json::from_str(FIRST).expect("fixture is json");
+        unlink(&mut source);
+        let page = page_of(&source.to_string(), true);
+        assert_eq!(page.tracks.len(), 2);
+        assert_eq!(page.tracks[1].artist, "Fixture video channel");
     }
 
     #[test]

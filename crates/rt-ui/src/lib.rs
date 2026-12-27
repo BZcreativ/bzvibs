@@ -7,6 +7,7 @@ pub mod eq_faders;
 pub mod feed_model;
 pub mod feed_view;
 pub mod fonts;
+pub mod icons;
 pub mod likes;
 pub mod list;
 pub mod lyrics_sync;
@@ -288,6 +289,13 @@ pub enum Message {
     RepeatCycled,
     VolumeChanged(f32),
     SeekChanged(f32),
+    SeekReleased,
+    MuteToggled,
+    RelatedLoaded(String, std::result::Result<Vec<Track>, String>),
+    RelatedClicked(usize),
+    RelatedRetryPressed,
+    StylesLoaded(std::result::Result<Page, String>),
+    StyleSelected(Style),
     ThemeCycled,
     EqGainChanged(usize, f32),
     EqBuiltinSelected(usize),
@@ -305,6 +313,50 @@ pub enum Message {
     Noop,
 }
 
+/// A kind of music YouTube Music has a page for: "Jazz", "Workout".
+#[derive(Debug, Clone, PartialEq)]
+pub struct Style(Target);
+
+impl std::fmt::Display for Style {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.title)
+    }
+}
+
+/// Where YouTube Music lists its styles.
+const STYLES_PAGE: &str = "FEmusic_moods_and_genres";
+
+/// The styles on that page: it lists moods first and genres last, and the
+/// genres are what most people look for.
+fn styles_in(page: Page) -> Vec<Style> {
+    let shelves = page.shelves.into_iter().rev();
+    shelves
+        .flat_map(|shelf| shelf.items)
+        .filter_map(|card| match card.action {
+            Action::Browse(target) => Some(Style(target)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The style a search names, in full or by one of its parts: "hip-hop" is
+/// "Rap & hip-hop".
+fn style_named<'a>(styles: &'a [Style], query: &str) -> Option<&'a Style> {
+    let query = query.trim().to_lowercase();
+    styles.iter().find(|style| {
+        let title = style.0.title.to_lowercase();
+        title == query || title.split(" & ").any(|part| part == query)
+    })
+}
+
+/// The songs that go with a track.
+#[derive(Debug)]
+pub enum Related {
+    Loading,
+    Ready(Vec<Track>),
+    Failed,
+}
+
 /// A message that shows itself for a few seconds and leaves.
 #[derive(Debug, Clone)]
 pub struct Toast {
@@ -315,6 +367,9 @@ pub struct Toast {
 /// How long a toast stays up, in ticks of the UI loop (20 per second).
 const TOAST_TICKS: u32 = 80;
 const MAX_TOASTS: usize = 3;
+
+/// How long the seek bar rests at one place before playback follows it.
+const SEEK_REST: Duration = Duration::from_millis(200);
 
 /// When playback gets this close to the end of the loaded pages, the next
 /// page is fetched, so a long list does not run out from under the queue.
@@ -379,6 +434,8 @@ pub struct BzvibsApp {
     pub shuffle: bool,
     pub repeat: Repeat,
     pub volume: f32,
+    /// Where the seek bar is being dragged to, and since when it rests there.
+    pub seek_to: Option<(f32, Instant)>,
     pub theme_index: usize,
     pub prefs: UiPrefs,
     /// The preferences as last written, so only a change is saved.
@@ -401,6 +458,8 @@ pub struct BzvibsApp {
     auth_session: Option<Arc<rt_api::SignInSession>>,
     /// True between clicking Sign in and Google answering with a code.
     pub auth_loading: bool,
+    /// The browser part of a sign-in is done; the account is being reached.
+    pub auth_connecting: bool,
     /// OAuth client setup card: `Some((id, secret))` while it is open.
     pub auth_setup: Option<(String, String)>,
     /// Cookie paste card: `Some(text)` while it is open (advanced path).
@@ -416,6 +475,10 @@ pub struct BzvibsApp {
     pub api: Option<Arc<ApiClient>>,
     /// The right panel's list: search results, a playlist, or the likes.
     pub list: TrackList,
+    /// The styles to pick from; empty until they are read.
+    pub styles: Vec<Style>,
+    /// What goes with the current track, and which track that is.
+    pub related: Option<(String, Related)>,
     /// The generation of the list the playing queue was started from. While
     /// it matches the list's, an edit to the list is the same edit to the
     /// queue.
@@ -483,6 +546,9 @@ impl Default for BzvibsApp {
             shuffle: false,
             repeat: Repeat::Off,
             volume: 1.0,
+            seek_to: None,
+            related: None,
+            styles: Vec::new(),
             theme_index: std::env::var("RT_THEME")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -497,6 +563,7 @@ impl Default for BzvibsApp {
             spectrum_analyzer: rt_audio::SpectrumAnalyzer::new(),
             auth: AuthState::SignedOut,
             auth_loading: false,
+            auth_connecting: false,
             auth_setup: None,
             browser_cookie: None,
             auth_open: false,
@@ -597,23 +664,28 @@ impl BzvibsApp {
         }
     }
 
-    /// Fetch a page of the signed-in list.
+    /// Fetch a page of a playlist, which needs no account, or of the likes.
     fn fetch_page(&mut self, request: PageRequest) -> Task<Message> {
-        let Some(client) = self.authed.clone() else {
-            self.list.abandon();
-            return Task::none();
-        };
-        Task::perform(
-            async move {
-                let token = request.token.as_deref();
-                let page = match &request.kind {
-                    ListKind::Playlist { id, .. } => client.playlist_page(id, token).await,
-                    _ => client.liked_page(token).await,
-                };
-                (request.generation, page)
-            },
-            |(generation, page)| Message::ListPageLoaded(generation, page),
-        )
+        let generation = request.generation;
+        let loaded = move |page| Message::ListPageLoaded(generation, page);
+        let token = request.token;
+        match (request.kind, self.reader(), self.authed.clone()) {
+            (ListKind::Playlist { id, .. }, Some(reader), _) => Task::perform(
+                async move {
+                    let id = rt_api::library::playlist_browse_id(&id);
+                    reader.list(&id, token.as_deref()).await
+                },
+                loaded,
+            ),
+            (ListKind::Liked, _, Some(client)) => Task::perform(
+                async move { client.liked_page(token.as_deref()).await },
+                loaded,
+            ),
+            _ => {
+                self.list.abandon();
+                Task::none()
+            }
+        }
     }
 
     fn open_list(&mut self, kind: ListKind) -> Task<Message> {
@@ -749,6 +821,12 @@ impl BzvibsApp {
         }
     }
 
+    /// Open a style's page on the Explore stage.
+    fn open_style(&mut self, style: &Style) -> Task<Message> {
+        self.section = Section::Explore;
+        self.follow(&style.0)
+    }
+
     /// Start a queue and show it in the list panel.
     fn start_queue(&mut self, tracks: Vec<Track>, start: usize, title: String) {
         if tracks.is_empty() {
@@ -858,6 +936,7 @@ impl BzvibsApp {
         playlists: Vec<PlaylistBrief>,
     ) -> Task<Message> {
         self.auth_loading = false;
+        self.auth_connecting = false;
         self.browser_cookie = None;
         self.auth_open = false;
         self.auth_advanced = false;
@@ -938,6 +1017,15 @@ impl BzvibsApp {
         }
         if let Some(p) = &self.player {
             p.send(Cmd::SetVolume((self.volume * 1000.0) as u32));
+        }
+    }
+
+    /// Move playback to where the seek bar was dragged.
+    fn seek(&mut self) {
+        if let Some((frac, _)) = self.seek_to.take()
+            && let Some(p) = &self.player
+        {
+            p.send(Cmd::Seek(frac));
         }
     }
 
@@ -1187,10 +1275,16 @@ impl BzvibsApp {
                 let request = self.list.begin(ListKind::Search {
                     query: query.clone(),
                 });
-                return Task::perform(
+                // A song search for "jazz" finds hours-long mixes with the
+                // word in their title; the style's own page has the music.
+                let page = style_named(&self.styles, &query)
+                    .cloned()
+                    .map_or_else(Task::none, |style| self.open_style(&style));
+                let songs = Task::perform(
                     async move { api.search_songs(&query).await.map_err(|e| e.to_string()) },
                     move |result| Message::SearchDone(request.generation, result),
                 );
+                return Task::batch([page, songs]);
             }
             Message::SearchDone(generation, Ok(tracks)) => {
                 // Results land in the queue panel; the section stays where
@@ -1202,7 +1296,7 @@ impl BzvibsApp {
                 }
             }
             Message::SearchDone(generation, Err(e)) => {
-                if generation == self.list.generation {
+                if self.list.page_failed(generation) {
                     self.ui_error = Some(format!("search: {e}"));
                 }
             }
@@ -1538,6 +1632,7 @@ impl BzvibsApp {
                 // so the session is real; connect with it exactly like
                 // the manual paste path does.
                 self.login_browser = None;
+                self.auth_connecting = true;
                 return self.connect_with_cookie(cookie);
             }
             Message::BrowserLoginCookie(Err(e)) => {
@@ -1595,6 +1690,7 @@ impl BzvibsApp {
             Message::BrowserSignInDone(Err(e)) => {
                 eprintln!("[auth] browser sign-in failed: {e}");
                 self.auth_loading = false;
+                self.auth_connecting = false;
                 self.ui_error = Some(format!("sign-in: {e}"));
             }
             Message::OauthIdChanged(v) => {
@@ -1842,6 +1938,14 @@ impl BzvibsApp {
             Message::Tick => {
                 let mut tasks: Vec<Task<Message>> = Vec::new();
                 self.tick_no = self.tick_no.wrapping_add(1);
+                // A drag that rests seeks too, as does one made with the
+                // arrow keys, which has no release.
+                if self
+                    .seek_to
+                    .is_some_and(|(_, at)| at.elapsed() >= SEEK_REST)
+                {
+                    self.seek();
+                }
                 // Once a second, so dragging a fader is not a write per step.
                 if self.tick_no.is_multiple_of(20) {
                     self.save_prefs();
@@ -1910,6 +2014,34 @@ impl BzvibsApp {
                             *s *= 0.72;
                         }
                     }
+                }
+                // The styles, at launch and every half minute until they
+                // are here.
+                if self.styles.is_empty()
+                    && self.tick_no % 600 == 1
+                    && let Some(api) = self.api.clone()
+                {
+                    let page = Target::new("Styles", STYLES_PAGE);
+                    tasks.push(Task::perform(
+                        async move { api.feed(&page, None).await },
+                        Message::StylesLoaded,
+                    ));
+                }
+                // What goes with the current track, once someone looks.
+                if self.tab == RightTab::Related
+                    && let Some(track) = &self.status.current
+                    && self.related.as_ref().map(|(id, _)| id) != Some(&track.video_id)
+                    && let Some(api) = self.api.clone()
+                {
+                    let id = track.video_id.clone();
+                    self.related = Some((id.clone(), Related::Loading));
+                    tasks.push(Task::perform(
+                        async move {
+                            let related = api.related(&id).await.map_err(|e| e.to_string());
+                            (id, related)
+                        },
+                        |(id, related)| Message::RelatedLoaded(id, related),
+                    ));
                 }
                 // Lyrics for whatever is playing, once per track: from the
                 // cache when it has them, otherwise from whichever source
@@ -2077,11 +2209,31 @@ impl BzvibsApp {
                 }
             }
             Message::VolumeChanged(v) => self.set_volume(v),
-            Message::SeekChanged(f) => {
-                if let Some(p) = &self.player {
-                    p.send(Cmd::Seek(f));
+            Message::SeekChanged(f) => self.seek_to = Some((f, Instant::now())),
+            Message::SeekReleased => self.seek(),
+            Message::MuteToggled => self.toggle_mute(),
+            Message::RelatedLoaded(video_id, result) => {
+                if let Some((id, related)) = &mut self.related
+                    && *id == video_id
+                {
+                    *related = result.map_or_else(
+                        |e| {
+                            eprintln!("[related] {e}");
+                            Related::Failed
+                        },
+                        Related::Ready,
+                    );
                 }
             }
+            Message::RelatedClicked(i) => {
+                if let Some((_, Related::Ready(tracks))) = &self.related {
+                    self.start_queue(tracks.clone(), i, "Related songs".to_string());
+                }
+            }
+            Message::RelatedRetryPressed => self.related = None,
+            Message::StylesLoaded(Ok(page)) => self.styles = styles_in(page),
+            Message::StylesLoaded(Err(e)) => eprintln!("[styles] {e}"),
+            Message::StyleSelected(style) => return self.open_style(&style),
             Message::ThemeCycled => {
                 self.theme_index = (self.theme_index + 1) % theme::THEMES.len();
             }
@@ -2254,4 +2406,19 @@ pub fn run() -> Result {
         .scale_factor(|state: &BzvibsApp| state.prefs.text_size.scale())
         .subscription(BzvibsApp::subscription)
         .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_style_is_found_by_its_name_or_a_part_of_it() {
+        let styles = ["Jazz", "Rap & hip-hop", "UK rap"].map(|t| Style(Target::new(t, "id")));
+        let named = |query| style_named(&styles, query).map(Style::to_string);
+        assert_eq!(named(" jazz "), Some("Jazz".to_string()));
+        assert_eq!(named("Hip-Hop"), Some("Rap & hip-hop".to_string()));
+        assert_eq!(named("jazz music"), None);
+        assert_eq!(named(""), None);
+    }
 }
