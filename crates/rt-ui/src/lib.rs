@@ -94,6 +94,22 @@ fn decode_artwork(bytes: &[u8]) -> std::result::Result<iced::widget::image::Hand
     ))
 }
 
+/// Sign in with whichever credential is stored: the browser cookie (the
+/// primary path) before the OAuth token.
+async fn restore_sign_in()
+-> std::result::Result<(Arc<rt_api::AuthedClient>, Vec<PlaylistBrief>), String> {
+    let client = if let Some(cookie) = rt_api::load_browser_cookie() {
+        rt_api::AuthedClient::from_browser_cookie(&cookie).await?
+    } else {
+        let token = rt_api::load_token()
+            .map_err(|e| format!("credential store: {e}"))?
+            .ok_or("no stored sign-in")?;
+        rt_api::AuthedClient::new(token).map_err(|e| e.to_string())?
+    };
+    let playlists = client.playlists().await.map_err(|e| e.to_string())?;
+    Ok((Arc::new(client), playlists))
+}
+
 /// Re-exported so the binary crate needs no direct iced dependency.
 pub use iced::Result;
 
@@ -229,6 +245,12 @@ pub enum Message {
     AuthSessionArrived(std::result::Result<Arc<rt_api::SignInSession>, String>),
     AuthCompleted(std::result::Result<(Arc<rt_api::AuthedClient>, Vec<PlaylistBrief>), String>),
     AuthDisconnectPressed,
+    /// Try the stored sign-in again.
+    AuthRetryPressed,
+    /// The stored sign-in was used, or could not be.
+    SignInRestored(std::result::Result<(Arc<rt_api::AuthedClient>, Vec<PlaylistBrief>), String>),
+    /// The account's playlists, read again after one was created.
+    PlaylistsRefreshed(std::result::Result<Vec<PlaylistBrief>, String>),
     /// Run the starter-mix search for a sidebar playlist / mood tile.
     MoodSearch(String),
     /// Select one of the right-panel filter chips.
@@ -343,6 +365,9 @@ pub enum AuthState {
     SignedIn {
         playlists: Vec<PlaylistBrief>,
     },
+    /// A stored sign-in that could not be used this time; it is kept, and
+    /// tried again when asked.
+    Unreachable,
 }
 
 pub struct BzvibsApp {
@@ -854,7 +879,15 @@ impl BzvibsApp {
         Task::batch(tasks)
     }
 
-    fn signed_out(&mut self) {
+    /// Use the stored sign-in, showing the account as signed in meanwhile.
+    fn reconnect(&mut self) -> Task<Message> {
+        self.auth = AuthState::SignedIn {
+            playlists: Vec::new(),
+        };
+        Task::perform(restore_sign_in(), Message::SignInRestored)
+    }
+
+    fn signed_out(&mut self) -> Task<Message> {
         self.auth = AuthState::SignedOut;
         self.authed = None;
         self.auth_session = None;
@@ -862,6 +895,7 @@ impl BzvibsApp {
         rt_config::session::clear_liked_ids();
         // The account's Home is not the anonymous one either.
         self.home = Feed::default();
+        self.enter_feed(self.section)
     }
 
     fn set_volume(&mut self, volume: f32) {
@@ -1031,8 +1065,14 @@ impl BzvibsApp {
         ));
         // The stage on show reads its feed. With a stored sign-in it waits
         // for the account, so Home is personalised from its first moment.
-        let stored_session =
-            rt_api::load_browser_cookie().is_some() || matches!(rt_api::load_token(), Ok(Some(_)));
+        let stored_session = rt_api::load_browser_cookie().is_some()
+            || match rt_api::load_token() {
+                Ok(token) => token.is_some(),
+                Err(e) => {
+                    app.ui_error = Some(format!("credential store: {e}"));
+                    false
+                }
+            };
         if matches!(app.section, Section::Home | Section::Explore) && !stored_session {
             tasks.push(app.enter_feed(app.section));
         }
@@ -1079,60 +1119,9 @@ impl BzvibsApp {
                 player.send(Cmd::SetVolume(0));
             }
         }
-        // Restore a previous session from the OS credential store. The
-        // browser-cookie credential is tried first (the primary path); its
-        // restore is async because the client fetches the session version.
-        let auth = if let Some(cookie) = rt_api::load_browser_cookie() {
-            app.auth = AuthState::SignedIn {
-                playlists: Vec::new(),
-            };
-            Task::perform(
-                async move {
-                    let client = rt_api::AuthedClient::from_browser_cookie(&cookie).await?;
-                    let client = Arc::new(client);
-                    let playlists = client.playlists().await.map_err(|e| e.to_string())?;
-                    Ok((client, playlists))
-                },
-                Message::BrowserSignInDone,
-            )
-        } else {
-            match rt_api::load_token() {
-                Ok(Some(token)) => match rt_api::AuthedClient::new(token) {
-                    Ok(client) => {
-                        let client = Arc::new(client);
-                        app.authed = Some(client.clone());
-                        app.auth = AuthState::SignedIn {
-                            playlists: Vec::new(),
-                        };
-                        Task::perform(
-                            async move {
-                                client
-                                    .playlists()
-                                    .await
-                                    .map(|b| (client, b))
-                                    .map_err(|e| e.to_string())
-                            },
-                            |r| match r {
-                                Ok((client, playlists)) => {
-                                    Message::AuthCompleted(Ok((client, playlists)))
-                                }
-                                Err(e) => Message::AuthCompleted(Err(e)),
-                            },
-                        )
-                    }
-                    Err(e) => {
-                        app.status.error = Some(format!("stored sign-in: {e}"));
-                        Task::none()
-                    }
-                },
-                Ok(None) => Task::none(),
-                Err(e) => {
-                    app.status.error = Some(format!("credential store: {e}"));
-                    Task::none()
-                }
-            }
-        };
-        tasks.push(auth);
+        if stored_session {
+            tasks.push(app.reconnect());
+        }
         (app, Task::batch(tasks))
     }
 
@@ -1646,8 +1635,22 @@ impl BzvibsApp {
             Message::AuthCompleted(Err(e)) => {
                 eprintln!("[auth] sign-in failed: {e}");
                 self.auth_loading = false;
-                self.signed_out();
                 self.ui_error = Some(format!("sign-in: {e}"));
+                return self.signed_out();
+            }
+            Message::AuthRetryPressed => {
+                self.ui_error = None;
+                return self.reconnect();
+            }
+            Message::SignInRestored(Ok((client, playlists))) => {
+                return self.signed_in(client, playlists);
+            }
+            Message::SignInRestored(Err(e)) => {
+                eprintln!("[auth] stored sign-in failed: {e}");
+                self.auth = AuthState::Unreachable;
+                self.ui_error = Some(format!("sign-in: {e}"));
+                // The stage waited for the account; show it without one.
+                return self.enter_feed(self.section);
             }
             Message::AuthDisconnectPressed => {
                 if let Err(e) = rt_api::clear_token() {
@@ -1655,7 +1658,7 @@ impl BzvibsApp {
                 }
                 // Drop whichever credential was in use.
                 rt_api::clear_browser_cookie();
-                self.signed_out();
+                return self.signed_out();
             }
             Message::MoodSearch(query) => {
                 // Sidebar starter mixes and Explore mood tiles are real
@@ -1704,21 +1707,20 @@ impl BzvibsApp {
                 // Refresh the sidebar from the account so the new list shows.
                 if let Some(client) = self.authed.clone() {
                     return Task::perform(
-                        async move {
-                            client
-                                .playlists()
-                                .await
-                                .map(|b| (client, b))
-                                .map_err(|e| e.to_string())
-                        },
-                        |r| match r {
-                            Ok((client, playlists)) => {
-                                Message::AuthCompleted(Ok((client, playlists)))
-                            }
-                            Err(e) => Message::AuthCompleted(Err(e)),
-                        },
+                        async move { client.playlists().await.map_err(|e| e.to_string()) },
+                        Message::PlaylistsRefreshed,
                     );
                 }
+            }
+            Message::PlaylistsRefreshed(Ok(playlists)) => {
+                if self.authed.is_some() {
+                    self.auth = AuthState::SignedIn { playlists };
+                }
+            }
+            Message::PlaylistsRefreshed(Err(e)) => {
+                self.ui_error = Some(format!(
+                    "playlist created, but the list did not refresh: {e}"
+                ));
             }
             Message::NewPlaylistCreated(Err(e)) => {
                 self.ui_error = Some(format!("create playlist: {e}"));
