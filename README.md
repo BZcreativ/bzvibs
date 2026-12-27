@@ -18,8 +18,10 @@ sine tests (+6.00 dB measured for a +6 dB 1 kHz peaking filter).
 - **One-click sign-in** — click "Sign in with Google", a browser window
   opens on music.youtube.com, sign in as usual and close the window. The
   app picks up the session by itself; nothing to copy, no codes. The
-  session is stored in the Windows credential manager. Manual cookie paste
-  and OAuth live behind "Advanced options".
+  session is stored in the Windows credential manager. If YouTube asks for
+  a sign-in before it serves a track, the session is written to a plaintext
+  file for that one `yt-dlp` run and deleted right after. Manual cookie
+  paste and OAuth live behind "Advanced options".
 - **Home feed** — the shelves YouTube Music would show you, signed in or
   not: quick picks, albums, artists, videos, each with artwork and "More".
   A row of mood chips (Relax, Energize, Workout, Focus…) narrows it;

@@ -904,16 +904,11 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
                     return;
                 }
             };
+            rt_api::oauth::remove_resolver_cookie_file();
             while let Ok((video_id, rate, channels, itx, live)) = job_rx.recv() {
                 let msg = match VideoId::parse(&video_id) {
                     Ok(id) => {
-                        // The signed-in session is offered as the resolve
-                        // fallback: anonymous first (the default clients
-                        // still serve direct URLs), then the session when
-                        // YouTube's bot wall answers instead.
-                        let resolver = YtDlpResolver {
-                            cookie_path: rt_api::oauth::resolver_cookie_file(),
-                        };
+                        let resolver = YtDlpResolver { use_session: true };
                         let cache_dir = rt_config::resolve_cache::resolve_dir();
                         match rt.block_on(load_track(
                             &resolver, &id, rate, channels, &live, &cache_dir,
