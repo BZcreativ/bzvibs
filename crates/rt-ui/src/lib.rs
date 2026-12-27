@@ -7,6 +7,7 @@ pub mod eq_faders;
 pub mod feed_model;
 pub mod feed_view;
 pub mod fonts;
+pub mod icons;
 pub mod likes;
 pub mod list;
 pub mod lyrics_sync;
@@ -289,6 +290,7 @@ pub enum Message {
     VolumeChanged(f32),
     SeekChanged(f32),
     SeekReleased,
+    MuteToggled,
     RelatedLoaded(String, std::result::Result<Vec<Track>, String>),
     RelatedClicked(usize),
     RelatedRetryPressed,
@@ -456,6 +458,8 @@ pub struct BzvibsApp {
     auth_session: Option<Arc<rt_api::SignInSession>>,
     /// True between clicking Sign in and Google answering with a code.
     pub auth_loading: bool,
+    /// The browser part of a sign-in is done; the account is being reached.
+    pub auth_connecting: bool,
     /// OAuth client setup card: `Some((id, secret))` while it is open.
     pub auth_setup: Option<(String, String)>,
     /// Cookie paste card: `Some(text)` while it is open (advanced path).
@@ -559,6 +563,7 @@ impl Default for BzvibsApp {
             spectrum_analyzer: rt_audio::SpectrumAnalyzer::new(),
             auth: AuthState::SignedOut,
             auth_loading: false,
+            auth_connecting: false,
             auth_setup: None,
             browser_cookie: None,
             auth_open: false,
@@ -666,7 +671,10 @@ impl BzvibsApp {
         let token = request.token;
         match (request.kind, self.reader(), self.authed.clone()) {
             (ListKind::Playlist { id, .. }, Some(reader), _) => Task::perform(
-                async move { reader.list(&id, token.as_deref()).await },
+                async move {
+                    let id = rt_api::library::playlist_browse_id(&id);
+                    reader.list(&id, token.as_deref()).await
+                },
                 loaded,
             ),
             (ListKind::Liked, _, Some(client)) => Task::perform(
@@ -928,6 +936,7 @@ impl BzvibsApp {
         playlists: Vec<PlaylistBrief>,
     ) -> Task<Message> {
         self.auth_loading = false;
+        self.auth_connecting = false;
         self.browser_cookie = None;
         self.auth_open = false;
         self.auth_advanced = false;
@@ -1623,6 +1632,7 @@ impl BzvibsApp {
                 // so the session is real; connect with it exactly like
                 // the manual paste path does.
                 self.login_browser = None;
+                self.auth_connecting = true;
                 return self.connect_with_cookie(cookie);
             }
             Message::BrowserLoginCookie(Err(e)) => {
@@ -1680,6 +1690,7 @@ impl BzvibsApp {
             Message::BrowserSignInDone(Err(e)) => {
                 eprintln!("[auth] browser sign-in failed: {e}");
                 self.auth_loading = false;
+                self.auth_connecting = false;
                 self.ui_error = Some(format!("sign-in: {e}"));
             }
             Message::OauthIdChanged(v) => {
@@ -2200,6 +2211,7 @@ impl BzvibsApp {
             Message::VolumeChanged(v) => self.set_volume(v),
             Message::SeekChanged(f) => self.seek_to = Some((f, Instant::now())),
             Message::SeekReleased => self.seek(),
+            Message::MuteToggled => self.toggle_mute(),
             Message::RelatedLoaded(video_id, result) => {
                 if let Some((id, related)) = &mut self.related
                     && *id == video_id

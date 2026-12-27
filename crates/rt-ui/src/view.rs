@@ -7,9 +7,10 @@
 //! Style rule: closures capture only `p: &'static Palette` (and Copy
 //! booleans), never the app borrow, so widgets stay 'static.
 
+use crate::icons::{Icon, icon};
 use crate::list::ListKind;
 use crate::theme::{self, Palette};
-use crate::{AuthState, BzvibsApp, Message, Related, RightTab, Section};
+use crate::{AuthState, BzvibsApp, Message, Related, Repeat, RightTab, Section};
 
 use iced::widget::slider::{Handle, HandleShape, Rail};
 use iced::widget::text::Wrapping;
@@ -53,15 +54,6 @@ fn pulse(tick_no: u64) -> f32 {
     1.0 - (phase * 2.0 - 1.0).abs()
 }
 
-fn accent_gradient(p: &Palette) -> Background {
-    Background::Gradient(
-        iced::gradient::Linear::new(std::f32::consts::FRAC_PI_4)
-            .add_stop(0.0, p.accent)
-            .add_stop(1.0, p.accent_soft)
-            .into(),
-    )
-}
-
 pub(crate) fn pill_border(color: Color) -> Border {
     Border {
         radius: 999.0.into(),
@@ -71,12 +63,78 @@ pub(crate) fn pill_border(color: Color) -> Border {
 }
 
 // ---------- shared button design system ----------
-// Four kinds, one geometry: primary (accent gradient, strong actions),
-// secondary (card fill, visible actions), ghost (transparent, tertiary),
-// destructive-adjacent actions use secondary with dim text. All get hover
-// brightening and consistent padding; disabled is dim text on transparent.
+// Flat fills on one geometry. The kind says what a button is for, and the
+// state (hover, press, disabled) comes from the widget, so every button in
+// the app answers the mouse the same way.
 
-const BTN_PAD: [f32; 2] = [6.0, 14.0];
+const BTN_PAD: [f32; 2] = [7.0, 14.0];
+const BTN_RADIUS: f32 = 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ButtonKind {
+    /// The one strong action of its group.
+    Primary,
+    Secondary,
+    /// No fill until the mouse is on it.
+    Ghost,
+    /// The chosen one of several: a tab, a chip, a page.
+    Selected,
+}
+
+fn tint(color: Color, a: f32) -> Color {
+    Color { a, ..color }
+}
+
+fn mix(a: Color, b: Color, share: f32) -> Color {
+    let part = |x: f32, y: f32| x + (y - x) * share;
+    Color::from_rgb(part(a.r, b.r), part(a.g, b.g), part(a.b, b.b))
+}
+
+pub(crate) fn button_style(p: &Palette, kind: ButtonKind, status: button::Status) -> button::Style {
+    use button::Status::{Active, Disabled, Hovered, Pressed};
+    let fill = |active: f32, hovered: f32, pressed: f32| match status {
+        Active => active,
+        Hovered => hovered,
+        Pressed => pressed,
+        Disabled => 0.04,
+    };
+    let (background, text_color) = match kind {
+        ButtonKind::Primary if status != Disabled => (
+            match status {
+                Hovered => mix(p.accent, Color::WHITE, 0.14),
+                Pressed => mix(p.accent, Color::BLACK, 0.14),
+                _ => p.accent,
+            },
+            on_accent(p),
+        ),
+        ButtonKind::Primary | ButtonKind::Secondary => {
+            (tint(p.text, fill(0.08, 0.15, 0.05)), p.text)
+        }
+        ButtonKind::Ghost => (
+            tint(p.text, fill(0.0, 0.08, 0.04)),
+            if status == Active { p.text_dim } else { p.text },
+        ),
+        ButtonKind::Selected => (tint(p.accent, fill(0.18, 0.26, 0.12)), p.accent),
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: if status == Disabled {
+            tint(p.text_dim, 0.55)
+        } else {
+            text_color
+        },
+        border: Border {
+            radius: BTN_RADIUS.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+/// `Selected` for the chosen one of a group, `other` for the rest.
+fn chosen(active: bool, other: ButtonKind) -> ButtonKind {
+    if active { ButtonKind::Selected } else { other }
+}
 
 pub(crate) fn text_button(
     p: &'static Palette,
@@ -88,63 +146,30 @@ pub(crate) fn text_button(
     button(text(label).size(12))
         .on_press_maybe(enabled.then_some(msg))
         .padding(BTN_PAD)
-        .style(move |_t, status| {
-            let hovered = status == button::Status::Hovered;
-            let disabled = !enabled;
-            let (bg, fg) = match kind {
-                ButtonKind::Primary => (
-                    if disabled {
-                        p.bg_card
-                    } else if hovered {
-                        p.accent_soft
-                    } else {
-                        p.accent
-                    },
-                    on_accent(p),
-                ),
-                ButtonKind::Secondary => {
-                    if disabled {
-                        (p.bg_card, p.text_dim)
-                    } else if hovered {
-                        (p.bg_card_active, p.text)
-                    } else {
-                        (p.bg_card, p.text)
-                    }
-                }
-                ButtonKind::Ghost => {
-                    if disabled {
-                        (Color::TRANSPARENT, p.text_dim)
-                    } else if hovered {
-                        (p.bg_card, p.text)
-                    } else {
-                        (Color::TRANSPARENT, p.text_dim)
-                    }
-                }
-            };
-            button::Style {
-                background: Some(Background::Color(bg)),
-                border: match kind {
-                    ButtonKind::Primary => Border {
-                        radius: 999.0.into(),
-                        ..Border::default()
-                    },
-                    ButtonKind::Secondary | ButtonKind::Ghost => pill_border(if disabled {
-                        p.bg_card
-                    } else {
-                        p.bg_card_active
-                    }),
-                },
-                text_color: fg,
-                ..button::Style::default()
-            }
-        })
+        .style(move |_t, status| button_style(p, kind, status))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ButtonKind {
-    Primary,
-    Secondary,
-    Ghost,
+/// A round button around an icon, `side` pixels across.
+pub(crate) fn icon_button(
+    p: &'static Palette,
+    shape: Icon,
+    side: f32,
+    kind: ButtonKind,
+    msg: Message,
+) -> button::Button<'static, Message> {
+    let color = button_style(p, kind, button::Status::Active).text_color;
+    button(container(icon(shape, side * 0.55, color)).center(Fill))
+        .on_press(msg)
+        .padding(0)
+        .width(side)
+        .height(side)
+        .style(move |_t, status| button::Style {
+            border: Border {
+                radius: 999.0.into(),
+                ..Border::default()
+            },
+            ..button_style(p, kind, status)
+        })
 }
 
 // ---------- sidebar ----------
@@ -176,20 +201,8 @@ fn sidebar(app: &BzvibsApp) -> Element<'static, Message> {
         let pill = button(text(label.to_string()).size(14))
             .on_press(msg)
             .width(Fill)
-            .padding([6, 12])
-            .style(move |_t, _s| button::Style {
-                background: Some(if active {
-                    accent_gradient(p)
-                } else {
-                    Background::Color(Color::TRANSPARENT)
-                }),
-                border: Border {
-                    radius: 12.0.into(),
-                    ..Border::default()
-                },
-                text_color: if active { on_accent(p) } else { p.text_dim },
-                ..button::Style::default()
-            });
+            .padding([8, 12])
+            .style(move |_t, status| button_style(p, chosen(active, ButtonKind::Ghost), status));
         nav_col = nav_col.push(pill);
     }
 
@@ -208,19 +221,11 @@ fn sidebar(app: &BzvibsApp) -> Element<'static, Message> {
     let mut auth_col = column![].spacing(4).padding([4, 0]);
     match &app.auth {
         AuthState::SignedOut => {
-            let sign_in = button(text("Sign in with Google").size(13))
+            let sign_in = button(text("Sign in with Google").size(13).width(Fill).center())
                 .on_press(Message::AuthStartPressed)
                 .padding([8, 12])
                 .width(Fill)
-                .style(move |_t, _s| button::Style {
-                    background: Some(accent_gradient(p)),
-                    border: Border {
-                        radius: 12.0.into(),
-                        ..Border::default()
-                    },
-                    text_color: on_accent(p),
-                    ..button::Style::default()
-                });
+                .style(move |_t, status| button_style(p, ButtonKind::Primary, status));
             auth_col = auth_col.push(sign_in);
         }
         AuthState::AwaitingUser {
@@ -275,9 +280,7 @@ fn sidebar(app: &BzvibsApp) -> Element<'static, Message> {
             let liked_active = app.list.is_liked();
             let liked = button(
                 row![
-                    text("♥")
-                        .size(12)
-                        .color(if liked_active { on_accent(p) } else { p.accent }),
+                    icon(Icon::HeartFilled, 14.0, p.accent),
                     text("Liked music").size(11),
                 ]
                 .spacing(6)
@@ -317,14 +320,13 @@ fn sidebar(app: &BzvibsApp) -> Element<'static, Message> {
             auth_col = auth_col
                 .height(Fill)
                 .push(scrollable(list).width(Fill).height(Fill));
-            let disconnect = button(text("Disconnect".to_string()).size(11))
-                .on_press(Message::AuthDisconnectPressed)
-                .padding([4, 10])
-                .style(move |_t, _s| button::Style {
-                    border: pill_border(p.text_dim),
-                    text_color: p.text_dim,
-                    ..button::Style::default()
-                });
+            let disconnect = text_button(
+                p,
+                "Disconnect".into(),
+                ButtonKind::Ghost,
+                true,
+                Message::AuthDisconnectPressed,
+            );
             auth_col = auth_col.push(disconnect);
         }
     }
@@ -359,30 +361,9 @@ fn sidebar_row_style(
     active: bool,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     move |_theme, status| button::Style {
-        background: Some(if active {
-            accent_gradient(p)
-        } else if status == button::Status::Hovered {
-            Background::Color(p.bg_card)
-        } else {
-            Background::Color(Color::TRANSPARENT)
-        }),
-        border: Border {
-            radius: 8.0.into(),
-            ..Border::default()
-        },
-        text_color: if active { on_accent(p) } else { p.text },
-        ..button::Style::default()
+        text_color: if active { p.accent } else { p.text },
+        ..button_style(p, chosen(active, ButtonKind::Ghost), status)
     }
-}
-
-/// Resolve a palette back to its &'static slot for move closures.
-fn palette_of(p: &Palette) -> &'static Palette {
-    theme::at(
-        theme::THEMES
-            .iter()
-            .position(|x| x.name == p.name)
-            .unwrap_or(0),
-    )
 }
 
 // ---------- top bar ----------
@@ -405,15 +386,13 @@ fn topbar(app: &BzvibsApp) -> Element<'static, Message> {
             selection: p.accent,
         });
 
-    let theme_label = format!("◑ {}", p.name);
-    let theme_button = button(text(theme_label).size(12))
-        .on_press(Message::ThemeCycled)
-        .padding([6, 12])
-        .style(move |_t, _s| button::Style {
-            border: pill_border(p.bg_card_active),
-            text_color: p.text_dim,
-            ..button::Style::default()
-        });
+    let theme_button = text_button(
+        p,
+        format!("Theme: {}", p.name),
+        ButtonKind::Secondary,
+        true,
+        Message::ThemeCycled,
+    );
 
     let style = pick_list(
         app.styles.clone(),
@@ -422,7 +401,9 @@ fn topbar(app: &BzvibsApp) -> Element<'static, Message> {
     )
     .placeholder("Browse by style")
     .text_size(12)
-    .padding([7, 14]);
+    .padding([7, 14])
+    .style(move |_t, status| pick_list_style(p, status))
+    .menu_style(move |_t| pick_menu_style(p));
 
     row![search, style, theme_button]
         .spacing(8)
@@ -432,28 +413,45 @@ fn topbar(app: &BzvibsApp) -> Element<'static, Message> {
         .into()
 }
 
+fn pick_list_style(p: &Palette, status: pick_list::Status) -> pick_list::Style {
+    let hovered = !matches!(status, pick_list::Status::Active);
+    pick_list::Style {
+        text_color: p.text,
+        placeholder_color: p.text,
+        handle_color: p.text_dim,
+        background: Background::Color(tint(p.text, if hovered { 0.15 } else { 0.08 })),
+        border: Border {
+            radius: BTN_RADIUS.into(),
+            ..Border::default()
+        },
+    }
+}
+
+fn pick_menu_style(p: &Palette) -> iced::overlay::menu::Style {
+    iced::overlay::menu::Style {
+        background: Background::Color(p.bg_card_active),
+        border: Border {
+            radius: BTN_RADIUS.into(),
+            color: tint(p.text, 0.12),
+            width: 1.0,
+        },
+        text_color: p.text,
+        selected_text_color: on_accent(p),
+        selected_background: Background::Color(p.accent),
+        shadow: iced::Shadow::default(),
+    }
+}
+
 // ---------- center stage ----------
 
 fn mode_pills(app: &BzvibsApp) -> Element<'static, Message> {
     let p = theme::at(app.theme_index);
     let song = button(text("Song").size(12))
         .padding([5, 16])
-        .style(move |_t, _s| button::Style {
-            background: Some(accent_gradient(p)),
-            border: Border {
-                radius: 999.0.into(),
-                ..Border::default()
-            },
-            text_color: on_accent(p),
-            ..button::Style::default()
-        });
+        .style(move |_t, _s| button_style(p, ButtonKind::Selected, button::Status::Active));
     let video = button(text("Video").size(12))
         .padding([5, 16])
-        .style(move |_t, _s| button::Style {
-            border: pill_border(p.bg_card_active),
-            text_color: p.text_dim,
-            ..button::Style::default()
-        });
+        .style(move |_t, status| button_style(p, ButtonKind::Secondary, status));
     // Honest disabled affordance: no press handler, caption explains why.
     row![
         song,
@@ -532,18 +530,15 @@ fn settings_stage(app: &BzvibsApp) -> Element<'static, Message> {
     let heading = text("Settings").size(24).color(p.text);
 
     // Appearance: theme cycler.
-    let theme_label = format!("◑ {}", p.name);
     let appearance = column![
         text("Appearance").size(15).color(p.text),
-        button(text(theme_label).size(12))
-            .on_press(Message::ThemeCycled)
-            .padding([6, 14])
-            .style(move |_t, _s| button::Style {
-                background: Some(Background::Color(p.bg_card)),
-                border: pill_border(p.bg_card_active),
-                text_color: p.text,
-                ..button::Style::default()
-            }),
+        text_button(
+            p,
+            format!("Theme: {}", p.name),
+            ButtonKind::Secondary,
+            true,
+            Message::ThemeCycled,
+        ),
     ]
     .spacing(6);
 
@@ -559,7 +554,9 @@ fn settings_stage(app: &BzvibsApp) -> Element<'static, Message> {
             Message::PrefsFontChanged,
         )
         .width(Length::Fixed(180.0))
-        .text_size(12),
+        .text_size(12)
+        .style(move |_t, status| pick_list_style(p, status))
+        .menu_style(move |_t| pick_menu_style(p)),
         text("applies after restart").size(10).color(p.text_dim),
     ]
     .spacing(10)
@@ -576,7 +573,9 @@ fn settings_stage(app: &BzvibsApp) -> Element<'static, Message> {
             Message::PrefsTextSizeChanged,
         )
         .width(Length::Fixed(180.0))
-        .text_size(12),
+        .text_size(12)
+        .style(move |_t, status| pick_list_style(p, status))
+        .menu_style(move |_t| pick_menu_style(p)),
         text(format!("scale ×{:.2}", app.prefs.text_size.scale()))
             .size(10)
             .color(p.text_dim),
@@ -734,30 +733,14 @@ fn library_row(
     button(
         row![
             text(title).size(13),
-            text(detail)
-                .size(10)
-                .color(if active { on_accent(p) } else { p.text_dim }),
+            text(detail).size(10).color(p.text_dim),
         ]
         .spacing(10),
     )
     .on_press(msg)
     .width(Fill)
     .padding([8, 12])
-    .style(move |_t, status| button::Style {
-        background: Some(if active {
-            Background::Color(p.accent)
-        } else if status == button::Status::Hovered {
-            Background::Color(p.bg_card_active)
-        } else {
-            Background::Color(p.bg_card)
-        }),
-        border: Border {
-            radius: 10.0.into(),
-            ..Border::default()
-        },
-        text_color: if active { on_accent(p) } else { p.text },
-        ..button::Style::default()
-    })
+    .style(move |_t, status| button_style(p, chosen(active, ButtonKind::Secondary), status))
     .into()
 }
 
@@ -768,68 +751,57 @@ fn library_row(
 fn google_login_card(app: &BzvibsApp) -> Element<'static, Message> {
     let p = theme::at(app.theme_index);
 
-    let status: Element<'static, Message> = if app.login_browser.is_some() {
-        text(
-            "The sign-in window is open. Sign in with your Google account inside it, \
-             then close that window — bzvibs connects by itself from there. \
-             Nothing to copy.",
-        )
-        .size(12)
-        .color(p.accent)
-        .into()
+    let words = if app.login_browser.is_some() {
+        "A browser window is open. Sign in with Google there, then close that \
+         window. bzvibs connects by itself once it is closed."
+    } else if app.auth_connecting {
+        "Signed in. Connecting to your account…"
     } else if app.auth_loading {
-        text("Opening the sign-in window…")
-            .size(12)
-            .color(p.text_dim)
-            .into()
+        "Opening the sign-in window…"
     } else {
-        text(
-            "Click below: your browser opens, you sign in with your Google \
-             account as usual and close the window — bzvibs connects \
-             automatically.",
-        )
-        .size(12)
-        .color(p.text_dim)
-        .into()
+        "A browser window opens. Sign in with Google there as usual, then \
+         close it, and bzvibs connects by itself."
     };
 
     let mut actions = row![].spacing(8);
-    if app.login_browser.is_some() {
-        actions = actions.push(text_button(
-            p,
-            "Cancel".into(),
-            ButtonKind::Ghost,
-            true,
-            Message::BrowserLoginCancelled,
-        ));
-    } else {
-        actions = actions.push(text_button(
-            p,
-            "Sign in with Google".into(),
-            ButtonKind::Primary,
-            !app.auth_loading,
-            Message::AuthStartPressed,
-        ));
-        actions = actions.push(text_button(
-            p,
-            if app.auth_advanced {
-                "Hide advanced".to_string()
-            } else {
-                "Advanced options".to_string()
-            },
-            ButtonKind::Ghost,
-            true,
-            Message::BrowserAdvancedToggled,
-        ));
+    if app.login_browser.is_none() {
+        actions = actions
+            .push(text_button(
+                p,
+                "Open sign-in window".into(),
+                ButtonKind::Primary,
+                !app.auth_loading,
+                Message::AuthStartPressed,
+            ))
+            .push(text_button(
+                p,
+                "Advanced options".into(),
+                ButtonKind::Ghost,
+                !app.auth_loading,
+                Message::BrowserAdvancedToggled,
+            ));
     }
+    actions = actions.push(text_button(
+        p,
+        "Cancel".into(),
+        ButtonKind::Ghost,
+        !app.auth_connecting,
+        Message::AuthSetupCancel,
+    ));
 
+    // A failed attempt says why here, where the next one starts.
+    let failure = app
+        .ui_error
+        .as_deref()
+        .map(|e| text(friendly_error(e)).size(12).color(p.accent));
     let card = column![
-        text("Sign in with Google").size(16).color(p.text),
-        status,
-        actions,
+        text("Sign in with Google").size(18).color(p.text),
+        text(words).size(13).color(p.text_dim),
     ]
-    .spacing(10)
-    .padding(18);
+    .push(failure)
+    .push(actions)
+    .spacing(14)
+    .padding(24);
 
     container(card)
         .width(Length::Fixed(520.0))
@@ -1110,36 +1082,40 @@ fn home_stage(app: &BzvibsApp) -> Element<'static, Message> {
         .into()
 }
 
-/// Section dispatch plus the overlays: sign-in cards, New playlist dialog,
-/// help. The sign-in cards mount here — not inside Library — because the
-/// sidebar "Sign in with Google" pill is present on every section; when the
-/// cards only rendered in Library, pressing the pill anywhere else set
-/// state that no stage displayed and the button looked dead.
+/// Section dispatch.
 fn stage(app: &BzvibsApp) -> Element<'static, Message> {
-    let base = match app.section {
+    match app.section {
         Section::Equalizer => eq_stage(app),
         Section::Settings => settings_stage(app),
         Section::Explore => crate::feed_view::feed_stage(app, Section::Explore),
         Section::Library => library_stage(app),
         Section::Home => home_stage(app),
+    }
+}
+
+/// What asks for attention over the page, if anything does: sign-in cards,
+/// the New playlist dialog, help.
+fn dialog(app: &BzvibsApp) -> Option<Element<'static, Message>> {
+    let card = if app.auth_setup.is_some() {
+        oauth_setup_card(app)
+    } else if app.auth_open && app.auth_advanced && app.browser_cookie.is_some() {
+        browser_cookie_card(app)
+    } else if app.auth_open {
+        google_login_card(app)
+    } else if app.new_playlist.is_some() {
+        new_playlist_dialog(app)
+    } else if app.help_open {
+        help_overlay(app)
+    } else {
+        return None;
     };
-    let mut page = column![base].spacing(8);
-    if app.auth_open {
-        page = page.push(google_login_card(app));
-    }
-    if app.auth_open && app.auth_advanced && app.browser_cookie.is_some() {
-        page = page.push(browser_cookie_card(app));
-    }
-    if app.auth_setup.is_some() {
-        page = page.push(oauth_setup_card(app));
-    }
-    if app.help_open {
-        page = page.push(help_overlay(app));
-    }
-    if app.new_playlist.is_some() {
-        page = page.push(new_playlist_dialog(app));
-    }
-    page.into()
+    // Opaque: the page behind takes no clicks while a dialog is up.
+    Some(iced::widget::opaque(container(card).center(Fill).style(
+        |_t| container::Style {
+            background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.6).into()),
+            ..container::Style::default()
+        },
+    )))
 }
 
 fn help_overlay(app: &BzvibsApp) -> Element<'static, Message> {
@@ -1160,7 +1136,13 @@ fn help_overlay(app: &BzvibsApp) -> Element<'static, Message> {
     let card = column![
         text("Keyboard shortcuts").size(18).color(p.text),
         rows,
-        text("Press ? again to close").size(10).color(p.text_dim),
+        text_button(
+            p,
+            "Close".into(),
+            ButtonKind::Secondary,
+            true,
+            Message::HelpToggled,
+        ),
     ]
     .spacing(12)
     .padding(20);
@@ -1189,16 +1171,7 @@ fn eq_preset_chip(
     button(text(label).size(11))
         .on_press(msg)
         .padding([4, 12])
-        .style(move |_t, _s| button::Style {
-            background: Some(if active {
-                Background::Color(p.accent)
-            } else {
-                Background::Color(p.bg_card)
-            }),
-            border: pill_border(Color::TRANSPARENT),
-            text_color: if active { on_accent(p) } else { p.text_dim },
-            ..button::Style::default()
-        })
+        .style(move |_t, status| button_style(p, chosen(active, ButtonKind::Secondary), status))
 }
 
 fn eq_stage(app: &BzvibsApp) -> Element<'static, Message> {
@@ -1211,15 +1184,8 @@ fn eq_stage(app: &BzvibsApp) -> Element<'static, Message> {
         button(text(if eq_enabled { "EQ on" } else { "EQ bypassed" }).size(11))
             .on_press(Message::EqBypassToggled)
             .padding([4, 12])
-            .style(move |_t, _s| button::Style {
-                background: Some(if eq_enabled {
-                    Background::Color(p.bg_card_active)
-                } else {
-                    Background::Color(p.bg_card)
-                }),
-                border: pill_border(p.accent),
-                text_color: p.text,
-                ..button::Style::default()
+            .style(move |_t, status| {
+                button_style(p, chosen(eq_enabled, ButtonKind::Secondary), status)
             }),
     ]
     .spacing(12)
@@ -1335,24 +1301,8 @@ fn chips_with(p: &'static Palette, selected: usize) -> Element<'static, Message>
         let chip = button(text(label).size(11))
             .on_press(Message::ChipSelected(i))
             .padding([4, 12])
-            .style(move |_t, status| button::Style {
-                background: Some(if active {
-                    Background::Color(palette_of(p).accent)
-                } else if status == button::Status::Hovered {
-                    Background::Color(palette_of(p).bg_card_active)
-                } else {
-                    Background::Color(palette_of(p).bg_card)
-                }),
-                border: Border {
-                    radius: 999.0.into(),
-                    ..Border::default()
-                },
-                text_color: if active {
-                    Color::from_rgb(0.05, 0.03, 0.02)
-                } else {
-                    palette_of(p).text_dim
-                },
-                ..button::Style::default()
+            .style(move |_t, status| {
+                button_style(p, chosen(active, ButtonKind::Secondary), status)
             });
         chips = chips.push(chip);
     }
@@ -1447,15 +1397,12 @@ fn heart_button(
     liked: bool,
     msg: Message,
 ) -> button::Button<'static, Message> {
-    button(text(if liked { "♥" } else { "♡" }).size(13))
-        .on_press(msg)
-        .padding([2, 6])
-        .style(move |_t, _s| button::Style {
-            background: Some(Background::Color(Color::TRANSPARENT)),
-            border: Border::default(),
-            text_color: if liked { p.accent } else { p.text_dim },
-            ..button::Style::default()
-        })
+    let (shape, kind) = if liked {
+        (Icon::HeartFilled, ButtonKind::Selected)
+    } else {
+        (Icon::Heart, ButtonKind::Ghost)
+    };
+    icon_button(p, shape, 26.0, kind, msg)
 }
 
 /// The list's name, and on the liked list the choice between songs only and
@@ -1498,16 +1445,7 @@ fn filter_chip(
     )
     .on_press(Message::LikedSongsOnlyToggled(songs_only))
     .padding([3, 10])
-    .style(move |_t, _s| button::Style {
-        background: Some(if active {
-            Background::Color(p.accent)
-        } else {
-            Background::Color(p.bg_card)
-        }),
-        border: pill_border(p.bg_card_active),
-        text_color: if active { on_accent(p) } else { p.text_dim },
-        ..button::Style::default()
-    })
+    .style(move |_t, status| button_style(p, chosen(active, ButtonKind::Secondary), status))
     .into()
 }
 
@@ -1544,19 +1482,7 @@ fn right_panel(app: &BzvibsApp) -> Element<'static, Message> {
         let tab_btn = button(text(label).size(10))
             .on_press(msg)
             .padding([4, 8])
-            .style(move |_t, _s| button::Style {
-                background: Some(if active {
-                    Background::Color(p.bg_card_active)
-                } else {
-                    Background::Color(Color::TRANSPARENT)
-                }),
-                border: Border {
-                    radius: 8.0.into(),
-                    ..Border::default()
-                },
-                text_color: if active { p.accent } else { p.text_dim },
-                ..button::Style::default()
-            });
+            .style(move |_t, status| button_style(p, chosen(active, ButtonKind::Ghost), status));
         tabs_row = tabs_row.push(tab_btn);
     }
 
@@ -1642,7 +1568,10 @@ fn related_pane(app: &BzvibsApp) -> Element<'static, Message> {
                 let msg = Message::RelatedClicked(i);
                 track_row(p, t, i + 1, false, unavailable, None, msg)
             });
-            scrollable(column(rows).spacing(2)).height(Fill).into()
+            let padding = iced::Padding::ZERO.right(14);
+            scrollable(column(rows).spacing(2).padding(padding))
+                .height(Fill)
+                .into()
         }
     }
 }
@@ -1652,31 +1581,6 @@ fn related_pane(app: &BzvibsApp) -> Element<'static, Message> {
 fn mmss(secs: f64) -> String {
     let total = secs.max(0.0) as u64;
     format!("{}:{:02}", total / 60, total % 60)
-}
-
-fn round_button(
-    p: &'static Palette,
-    label: String,
-    primary: bool,
-    msg: Message,
-) -> button::Button<'static, Message> {
-    button(text(label).size(if primary { 14 } else { 12 }))
-        .on_press(msg)
-        .width(if primary { 44 } else { 34 })
-        .height(if primary { 44 } else { 34 })
-        .style(move |_t, _s| button::Style {
-            background: Some(if primary {
-                accent_gradient(p)
-            } else {
-                Background::Color(p.bg_card)
-            }),
-            border: Border {
-                radius: 999.0.into(),
-                ..Border::default()
-            },
-            text_color: if primary { on_accent(p) } else { p.text },
-            ..button::Style::default()
-        })
 }
 
 fn accent_slider<F>(
@@ -1726,10 +1630,16 @@ fn playback_bar(app: &BzvibsApp) -> Element<'static, Message> {
             .map(load_stage_text)
             .unwrap_or_else(|| "loading".to_string())
     });
-    let play_label = if playing {
-        "❚❚".to_string()
+    let play_icon = if playing { Icon::Pause } else { Icon::Play };
+    let repeat_icon = if app.repeat == Repeat::One {
+        Icon::RepeatOne
     } else {
-        "▶".to_string()
+        Icon::Repeat
+    };
+    let volume_icon = if app.volume > 0.0 {
+        Icon::Volume
+    } else {
+        Icon::Muted
     };
 
     let duration = app.status.duration_secs;
@@ -1774,10 +1684,17 @@ fn playback_bar(app: &BzvibsApp) -> Element<'static, Message> {
         .as_ref()
         .is_some_and(|t| app.liked_shown(&t.video_id));
 
+    let control = |shape, on, msg| icon_button(p, shape, 36.0, chosen(on, ButtonKind::Ghost), msg);
     row![
-        round_button(p, "⏮".to_string(), false, Message::PrevPressed),
-        round_button(p, play_label, true, Message::PlayPressed),
-        round_button(p, "⏭".to_string(), false, Message::NextPressed),
+        control(Icon::Previous, false, Message::PrevPressed),
+        icon_button(
+            p,
+            play_icon,
+            44.0,
+            ButtonKind::Primary,
+            Message::PlayPressed
+        ),
+        control(Icon::Next, false, Message::NextPressed),
         text(format!("{} / {}", mmss(position), mmss(duration)))
             .size(11)
             .color(p.text_dim),
@@ -1791,11 +1708,15 @@ fn playback_bar(app: &BzvibsApp) -> Element<'static, Message> {
         })
         .size(10)
         .color(p.text_dim),
-        round_button(p, "⤨".to_string(), false, Message::ShuffleToggled),
-        round_button(p, "↻".to_string(), false, Message::RepeatCycled),
-        text(format!("{:?}", app.repeat)).size(9).color(p.text_dim),
+        control(Icon::Shuffle, app.shuffle, Message::ShuffleToggled),
+        control(
+            repeat_icon,
+            app.repeat != Repeat::Off,
+            Message::RepeatCycled
+        ),
         heart_button(p, liked, Message::LikeToggled(None)),
-        accent_slider(p, 0.0..=1.0, app.volume, Message::VolumeChanged),
+        control(volume_icon, false, Message::MuteToggled),
+        accent_slider(p, 0.0..=1.0, app.volume, Message::VolumeChanged).width(140),
     ]
     .spacing(8)
     .padding([10, 16])
@@ -1920,6 +1841,7 @@ pub fn view(app: &BzvibsApp) -> Element<'static, Message> {
             .width(Fill)
             .height(Fill)
             .push(page)
+            .push(dialog(app))
             .push(toasts),
     )
     .width(Fill)
