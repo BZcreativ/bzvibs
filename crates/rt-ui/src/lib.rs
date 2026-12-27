@@ -288,6 +288,7 @@ pub enum Message {
     RepeatCycled,
     VolumeChanged(f32),
     SeekChanged(f32),
+    SeekReleased,
     ThemeCycled,
     EqGainChanged(usize, f32),
     EqBuiltinSelected(usize),
@@ -315,6 +316,9 @@ pub struct Toast {
 /// How long a toast stays up, in ticks of the UI loop (20 per second).
 const TOAST_TICKS: u32 = 80;
 const MAX_TOASTS: usize = 3;
+
+/// How long the seek bar rests at one place before playback follows it.
+const SEEK_REST: Duration = Duration::from_millis(200);
 
 /// When playback gets this close to the end of the loaded pages, the next
 /// page is fetched, so a long list does not run out from under the queue.
@@ -379,6 +383,8 @@ pub struct BzvibsApp {
     pub shuffle: bool,
     pub repeat: Repeat,
     pub volume: f32,
+    /// Where the seek bar is being dragged to, and since when it rests there.
+    pub seek_to: Option<(f32, Instant)>,
     pub theme_index: usize,
     pub prefs: UiPrefs,
     /// The preferences as last written, so only a change is saved.
@@ -483,6 +489,7 @@ impl Default for BzvibsApp {
             shuffle: false,
             repeat: Repeat::Off,
             volume: 1.0,
+            seek_to: None,
             theme_index: std::env::var("RT_THEME")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -938,6 +945,15 @@ impl BzvibsApp {
         }
         if let Some(p) = &self.player {
             p.send(Cmd::SetVolume((self.volume * 1000.0) as u32));
+        }
+    }
+
+    /// Move playback to where the seek bar was dragged.
+    fn seek(&mut self) {
+        if let Some((frac, _)) = self.seek_to.take()
+            && let Some(p) = &self.player
+        {
+            p.send(Cmd::Seek(frac));
         }
     }
 
@@ -1842,6 +1858,14 @@ impl BzvibsApp {
             Message::Tick => {
                 let mut tasks: Vec<Task<Message>> = Vec::new();
                 self.tick_no = self.tick_no.wrapping_add(1);
+                // A drag that rests seeks too, as does one made with the
+                // arrow keys, which has no release.
+                if self
+                    .seek_to
+                    .is_some_and(|(_, at)| at.elapsed() >= SEEK_REST)
+                {
+                    self.seek();
+                }
                 // Once a second, so dragging a fader is not a write per step.
                 if self.tick_no.is_multiple_of(20) {
                     self.save_prefs();
@@ -2077,11 +2101,8 @@ impl BzvibsApp {
                 }
             }
             Message::VolumeChanged(v) => self.set_volume(v),
-            Message::SeekChanged(f) => {
-                if let Some(p) = &self.player {
-                    p.send(Cmd::Seek(f));
-                }
-            }
+            Message::SeekChanged(f) => self.seek_to = Some((f, Instant::now())),
+            Message::SeekReleased => self.seek(),
             Message::ThemeCycled => {
                 self.theme_index = (self.theme_index + 1) % theme::THEMES.len();
             }
