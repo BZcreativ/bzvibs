@@ -34,6 +34,7 @@ use iced::{Element, Task};
 use rt_api::feed::Action;
 use rt_api::{ApiClient, Destination, More, Page, PlaylistBrief, Reader, Target, Track, TrackPage};
 use rt_config::session::{QueueSource, Repeat as SavedRepeat, Session};
+use rt_config::ui_prefs::{EqPrefs, UiPrefs};
 use rt_player::{Cmd, Notice, PlayerHandle, RestoredQueue, Status};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -333,12 +334,12 @@ pub struct EqUiState {
     pub save_name: String,
 }
 
-impl Default for EqUiState {
-    fn default() -> Self {
+impl From<&EqPrefs> for EqUiState {
+    fn from(saved: &EqPrefs) -> Self {
         EqUiState {
-            enabled: true,
-            gains_db: [0.0; 8],
-            preset_name: "Flat".into(),
+            enabled: saved.enabled,
+            gains_db: saved.gains_db.map(|gain| gain.clamp(-12.0, 12.0)),
+            preset_name: saved.preset_name.clone(),
             user_presets: Vec::new(),
             save_name: String::new(),
         }
@@ -379,7 +380,9 @@ pub struct BzvibsApp {
     pub repeat: Repeat,
     pub volume: f32,
     pub theme_index: usize,
-    pub prefs: rt_config::ui_prefs::UiPrefs,
+    pub prefs: UiPrefs,
+    /// The preferences as last written, so only a change is saved.
+    prefs_saved: UiPrefs,
     pub eq: EqUiState,
     pub lyrics: Option<LyricsState>,
     lyrics_loading_for: Option<String>,
@@ -466,7 +469,8 @@ pub struct BzvibsApp {
 
 impl Default for BzvibsApp {
     fn default() -> Self {
-        BzvibsApp {
+        let prefs = rt_config::ui_prefs::load();
+        let mut app = BzvibsApp {
             section: match std::env::var("RT_SECTION").as_deref() {
                 Ok("equalizer") => Section::Equalizer,
                 Ok("explore") => Section::Explore,
@@ -482,10 +486,11 @@ impl Default for BzvibsApp {
             theme_index: std::env::var("RT_THEME")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .map(|i| i % theme::THEMES.len())
-                .unwrap_or(0),
-            prefs: rt_config::ui_prefs::load(),
-            eq: EqUiState::default(),
+                .unwrap_or(prefs.theme)
+                % theme::THEMES.len(),
+            eq: EqUiState::from(&prefs.eq),
+            prefs_saved: prefs.clone(),
+            prefs,
             lyrics: None,
             lyrics_loading_for: None,
             spectrum: vec![0.0; rt_audio::BAND_COUNT],
@@ -529,7 +534,9 @@ impl Default for BzvibsApp {
             artwork: ArtworkCache::default(),
             lyric_scroll: LyricScroll::default(),
             lyric_line: None,
-        }
+        };
+        app.prefs_saved = app.current_prefs();
+        app
     }
 }
 
@@ -898,6 +905,30 @@ impl BzvibsApp {
         self.enter_feed(self.section)
     }
 
+    fn current_prefs(&self) -> UiPrefs {
+        UiPrefs {
+            theme: self.theme_index,
+            eq: EqPrefs {
+                enabled: self.eq.enabled,
+                gains_db: self.eq.gains_db,
+                preset_name: self.eq.preset_name.clone(),
+            },
+            ..self.prefs.clone()
+        }
+    }
+
+    /// Save the preferences if they changed since the last save.
+    fn save_prefs(&mut self) {
+        let prefs = self.current_prefs();
+        if prefs == self.prefs_saved {
+            return;
+        }
+        if let Err(e) = rt_config::ui_prefs::store(&prefs) {
+            self.ui_error = Some(format!("prefs save: {e}"));
+        }
+        self.prefs_saved = prefs;
+    }
+
     fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
         // Remember the last audible level: it is what unmute and the saved
@@ -1053,6 +1084,7 @@ impl BzvibsApp {
     /// any, restores the signed-in state.
     pub fn boot() -> (BzvibsApp, Task<Message>) {
         let mut app = BzvibsApp::new();
+        app.push_eq();
         app.liked_ids = rt_config::session::load_liked_ids();
         let mut tasks = Vec::new();
         if !app.restore_session() {
@@ -1277,6 +1309,7 @@ impl BzvibsApp {
             Message::CloseRequested(id) => {
                 // The last checkpoint may be seconds old: write where the
                 // track really stands before the window goes.
+                self.save_prefs();
                 if self.probe_launch {
                     // The track an RT_PLAY launch started is no one's session.
                 } else if self.status.queue.is_empty() {
@@ -1809,6 +1842,10 @@ impl BzvibsApp {
             Message::Tick => {
                 let mut tasks: Vec<Task<Message>> = Vec::new();
                 self.tick_no = self.tick_no.wrapping_add(1);
+                // Once a second, so dragging a fader is not a write per step.
+                if self.tick_no.is_multiple_of(20) {
+                    self.save_prefs();
+                }
                 if let Some(player) = &self.player {
                     let st = player.status();
                     // A fresh engine error number is a new error: it
@@ -2050,21 +2087,15 @@ impl BzvibsApp {
             }
             Message::PrefsFontChanged(f) => {
                 self.prefs.font = f;
-                if let Err(e) = rt_config::ui_prefs::store(&self.prefs) {
-                    self.ui_error = Some(format!("prefs save: {e}"));
-                }
+                self.save_prefs();
             }
             Message::PrefsTextSizeChanged(s) => {
                 self.prefs.text_size = s;
-                if let Err(e) = rt_config::ui_prefs::store(&self.prefs) {
-                    self.ui_error = Some(format!("prefs save: {e}"));
-                }
+                self.save_prefs();
             }
             Message::PrefsAutoResumeChanged(on) => {
                 self.prefs.auto_resume = on;
-                if let Err(e) = rt_config::ui_prefs::store(&self.prefs) {
-                    self.ui_error = Some(format!("prefs save: {e}"));
-                }
+                self.save_prefs();
             }
             Message::EqGainChanged(i, v) => {
                 if i < 8 {
