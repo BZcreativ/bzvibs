@@ -125,7 +125,7 @@ impl LiveLoad {
         let permille = self.permille.load(Ordering::Relaxed);
         LoadProgress {
             stage,
-            frac: (permille != PERMILLE_NONE).then(|| permille as f32 / 1000.0),
+            frac: (permille != PERMILLE_NONE).then_some(permille as f32 / 1000.0),
         }
     }
 }
