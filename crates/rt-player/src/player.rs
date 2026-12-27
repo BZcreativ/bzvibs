@@ -10,7 +10,7 @@ use rt_audio::{Player, decode, linear_resample};
 use rt_stream::{FetchError, ResolvedStream, StreamResolver, VideoId, YtDlpResolver, fetch_full};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -65,11 +65,14 @@ fn download_permille(done: u64, total: u64) -> u16 {
     }
 }
 
-/// Telemetry for one in-flight load: the loader thread writes it, the
-/// engine's tick reads it. Relaxed orderings suffice — pure display data.
+/// One in-flight load, shared by the engine and the loader thread: progress
+/// goes one way, cancellation the other. Relaxed orderings suffice — no
+/// other data depends on them.
 struct LiveLoad {
     stage: AtomicU8,
     permille: AtomicU16,
+    /// Set by the engine once nobody waits for this load any more.
+    cancelled: AtomicBool,
 }
 
 impl LiveLoad {
@@ -77,7 +80,28 @@ impl LiveLoad {
         Arc::new(LiveLoad {
             stage: AtomicU8::new(LoadStage::Resolving as u8),
             permille: AtomicU16::new(PERMILLE_NONE),
+            cancelled: AtomicBool::new(false),
         })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    async fn until_cancelled(&self) {
+        while !self.cancelled.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Run `work` unless this load is cancelled first: `None`, with the
+    /// work dropped where it stood.
+    async fn unless_cancelled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.until_cancelled() => None,
+            done = work => Some(done),
+        }
     }
 
     fn set_stage(&self, stage: LoadStage) {
@@ -459,6 +483,18 @@ impl Engine {
         self.queue.as_ref().and_then(|q| q.current()).cloned()
     }
 
+    /// Give up every load but `wanted`'s: the loader takes one at a time, and
+    /// the track standing now must not queue behind tracks already left.
+    fn cancel_loads_except(&mut self, wanted: &str) {
+        self.pending.retain(|id, live| {
+            let keep = id == wanted;
+            if !keep {
+                live.cancel();
+            }
+            keep
+        });
+    }
+
     /// Hand a track to the loader, once per video id.
     fn load(&mut self, track: &Track) {
         if self.pending.contains_key(&track.video_id) {
@@ -548,6 +584,7 @@ impl Engine {
             s.error = None;
         }
         self.publish();
+        self.cancel_loads_except(&track.video_id);
         if let Some(hit) = self.cache.get(&track.video_id).cloned() {
             self.install(hit, resume);
         } else {
@@ -931,9 +968,11 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
                     Ok(id) => {
                         let resolver = YtDlpResolver { use_session: true };
                         let cache_dir = rt_config::resolve_cache::resolve_dir();
-                        match rt.block_on(load_track(
-                            &resolver, &id, rate, channels, &live, &cache_dir,
-                        )) {
+                        let load = load_track(&resolver, &id, rate, channels, &live, &cache_dir);
+                        let Some(loaded) = rt.block_on(live.unless_cancelled(load)) else {
+                            continue;
+                        };
+                        match loaded {
                             Ok(samples) => Internal::Loaded {
                                 video_id: id.as_str().to_string(),
                                 samples: Arc::new(samples),
@@ -1266,6 +1305,18 @@ mod tests {
                 frac: Some(1.0)
             }
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_load_drops_work_that_would_never_end() {
+        let live = LiveLoad::new();
+        let load = live.unless_cancelled(std::future::pending::<()>());
+        let (outcome, ()) = tokio::join!(load, async { live.cancel() });
+        assert_eq!(outcome, None);
+        // Cancelled while still queued: the work never starts.
+        let started = async { panic!("must not run") };
+        assert_eq!(live.unless_cancelled(started).await, None::<()>);
+        assert_eq!(LiveLoad::new().unless_cancelled(async { 7 }).await, Some(7));
     }
 
     #[test]
