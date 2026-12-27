@@ -449,8 +449,8 @@ struct Engine {
     /// and a pause pressed while a track is still loading holds until it is
     /// in.
     intent_paused: bool,
-    /// Where the track being loaded should stand once it is in.
-    resume: Option<f64>,
+    /// Where the track being loaded should stand once it is in, in seconds.
+    resume: f64,
     /// Load failures in a row on the current queue.
     failures: usize,
     /// Sequence number of the next notice.
@@ -511,10 +511,11 @@ impl Engine {
         ));
     }
 
-    /// Put decoded samples on the device. `resume` stands paused at that
-    /// position instead of playing from the start.
-    fn install(&mut self, samples: Arc<Vec<f32>>, resume: Option<f64>) {
-        self.resume = None;
+    /// Put decoded samples on the device, standing `at` seconds in, and play
+    /// them unless the user wants silence.
+    fn install(&mut self, samples: Arc<Vec<f32>>, at: f64) {
+        self.resume = 0.0;
+        let paused = self.intent_paused;
         let mut feeder = Feeder {
             samples,
             channels: self.layout.channels as usize,
@@ -535,22 +536,19 @@ impl Engine {
             feeder.feed(&mut self.player);
         }
         let duration = feeder.frames_total() / self.layout.rate as f64;
-        let position_secs = match resume {
-            Some(at) => {
-                let at = resume_position(at, duration);
-                feeder.seek_fraction(&mut self.player, (at / duration) as f32);
-                self.player.pause();
-                at
-            }
-            None => {
-                self.player.resume();
-                0.0
-            }
-        };
+        let position_secs = resume_position(at, duration);
+        if position_secs > 0.0 {
+            feeder.seek_fraction(&mut self.player, (position_secs / duration) as f32);
+        }
+        if paused {
+            self.player.pause();
+        } else {
+            self.player.resume();
+        }
         if let Ok(mut s) = self.status.lock() {
             s.duration_secs = duration;
             s.position_secs = position_secs;
-            s.transport = if resume.is_some() {
+            s.transport = if paused {
                 TransportState::Paused
             } else {
                 TransportState::Playing
@@ -560,16 +558,16 @@ impl Engine {
         self.feeder = Some(feeder);
     }
 
-    /// Stand on the queue's current track: mark it loading, then install it
-    /// from the prefetch cache or hand it to the loader.
-    fn play_current(&mut self, resume: Option<f64>) {
+    /// Stand on the queue's current track, `at` seconds in: mark it loading,
+    /// then install it from the prefetch cache or hand it to the loader.
+    fn play_current(&mut self, at: f64) {
         let Some(track) = self.current() else {
             return;
         };
         self.feeder = None;
         self.player.pause();
         self.player.request_flush();
-        self.resume = resume;
+        self.resume = at;
         if let Ok(mut s) = self.status.lock() {
             s.current = Some(track.clone());
             s.transport = TransportState::Loading(track.title.clone());
@@ -586,24 +584,23 @@ impl Engine {
         self.publish();
         self.cancel_loads_except(&track.video_id);
         if let Some(hit) = self.cache.get(&track.video_id).cloned() {
-            self.install(hit, resume);
+            self.install(hit, at);
         } else {
             self.load(&track);
         }
     }
 
-    /// Stand on the queue's current track, paused at `resume` when given.
+    /// Stand on the queue's current track, `at` seconds in.
     /// Tracks already known not to load are stepped over without asking the
     /// loader again, until one is worth asking or the queue runs out.
-    fn stand(&mut self, resume: Option<f64>) {
-        let mut resume = resume;
+    fn stand(&mut self, mut at: f64) {
         while let Some(track) = self.current() {
             if !self.known_bad.contains(&track.video_id) {
-                self.play_current(resume);
+                self.play_current(at);
                 return;
             }
             // Whatever comes next starts from its beginning.
-            resume = resume.map(|_| 0.0);
+            at = 0.0;
             self.failures += 1;
             if !self.step_past(&track, "it would not load") {
                 return;
@@ -647,7 +644,7 @@ impl Engine {
         self.known_bad.insert(failed.video_id.clone());
         self.failures += 1;
         if self.step_past(&failed, &error) {
-            self.stand(self.intent_paused.then_some(0.0));
+            self.stand(0.0);
         }
     }
 
@@ -704,8 +701,7 @@ impl Engine {
                 // (this track was overtaken) leaves the standing track's
                 // progress alone.
                 if concerns_current(&video_id, self.current().as_ref()) {
-                    let resume = self.intent_paused.then(|| self.resume.unwrap_or(0.0));
-                    self.install(samples, resume);
+                    self.install(samples, self.resume);
                     // This one plays: the refusals before it no longer count.
                     self.failures = 0;
                 }
@@ -745,7 +741,7 @@ impl Engine {
                 self.intent_paused = false;
                 self.failures = 0;
                 self.known_bad.clear();
-                self.stand(None);
+                self.stand(0.0);
             }
             Cmd::SyncQueue(tracks) => {
                 if let Some(q) = self.queue.as_mut() {
@@ -765,7 +761,7 @@ impl Engine {
                 self.failures = 0;
                 self.known_bad.clear();
                 self.publish();
-                self.stand(Some(restored.position_secs));
+                self.stand(restored.position_secs);
             }
             Cmd::Pause => self.set_paused(true),
             Cmd::Resume => self.set_paused(false),
@@ -776,11 +772,12 @@ impl Engine {
                     .map(|s| s.transport == TransportState::Stopped)
                     .unwrap_or(true);
                 if stopped {
-                    // Nothing is in to hold or release (a queue that ran out,
-                    // a session that never played); the next queue starts by
-                    // itself. Releasing the device here would only run it on
-                    // an empty ring.
+                    // The queue ran out or gave up: play the track it still
+                    // stands on again, with every refusal forgiven.
                     self.intent_paused = false;
+                    self.failures = 0;
+                    self.known_bad.clear();
+                    self.stand(0.0);
                 } else {
                     self.set_paused(!self.intent_paused);
                 }
@@ -793,7 +790,7 @@ impl Engine {
                     .map(|q| if forward { q.advance() } else { q.go_back() });
                 match outcome {
                     Some(AdvanceOutcome::Play(_)) | Some(AdvanceOutcome::SameTrack) => {
-                        self.stand(self.intent_paused.then_some(0.0));
+                        self.stand(0.0);
                     }
                     Some(AdvanceOutcome::Stop) => self.stop(None),
                     None => {}
@@ -855,7 +852,7 @@ impl Engine {
                 AdvanceOutcome::Stop => None,
             });
             if next.is_some() {
-                self.stand(None);
+                self.stand(0.0);
             } else {
                 self.stop(None);
             }
@@ -1008,7 +1005,7 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
         jobs: job_tx,
         loaded: itx,
         intent_paused: false,
-        resume: None,
+        resume: 0.0,
         failures: 0,
         notice_seq: 0,
     };
