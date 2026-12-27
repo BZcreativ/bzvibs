@@ -415,7 +415,16 @@ fn topbar(app: &BzvibsApp) -> Element<'static, Message> {
             ..button::Style::default()
         });
 
-    row![search, theme_button]
+    let style = pick_list(
+        app.styles.clone(),
+        None::<crate::Style>,
+        Message::StyleSelected,
+    )
+    .placeholder("Browse by style")
+    .text_size(12)
+    .padding([7, 14]);
+
+    row![search, style, theme_button]
         .spacing(8)
         .padding([8, 16])
         .width(Fill)
