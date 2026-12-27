@@ -7,7 +7,7 @@
 
 use crate::lyrics_sync::{PAD, ROW_HEIGHT};
 use crate::theme::{self, Palette};
-use crate::view::{ButtonKind, pill_border, text_button};
+use crate::view::{ButtonKind, button_style, pill_border, text_button};
 use crate::{BzvibsApp, Message};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::Wrapping;
@@ -47,12 +47,7 @@ pub fn lyrics_pane(app: &BzvibsApp) -> Element<'static, Message> {
                 button(text(glyph).size(10))
                     .on_press(Message::LyricsNudged(delta))
                     .padding([1, 6])
-                    .style(move |_theme, _status| button::Style {
-                        background: Some(Background::Color(p.bg_card)),
-                        border: pill_border(p.bg_card_active),
-                        text_color: p.text_dim,
-                        ..button::Style::default()
-                    }),
+                    .style(move |_t, status| button_style(p, ButtonKind::Secondary, status)),
             );
         }
         if lyrics.offset_ms != 0 {
