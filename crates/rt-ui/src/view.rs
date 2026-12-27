@@ -1637,7 +1637,12 @@ fn accent_slider<F>(
 where
     F: Fn(f32) -> Message + 'static,
 {
-    slider(range, value, msg).style(move |_t, _s| slider::Style {
+    let slider = slider(range, value, msg)
+        // iced steps by 1 unless told otherwise: on 0..=1 that is only the
+        // two ends.
+        .step(0.001_f32)
+        .height(20);
+    slider.style(move |_t, _s| slider::Style {
         rail: Rail {
             backgrounds: (
                 Background::Color(p.accent),
@@ -1677,7 +1682,10 @@ fn playback_bar(app: &BzvibsApp) -> Element<'static, Message> {
     };
 
     let duration = app.status.duration_secs;
-    let position = app.status.position_secs.min(duration.max(0.001));
+    let position = match app.seek_to {
+        Some((frac, _)) => f64::from(frac) * duration,
+        None => app.status.position_secs.min(duration.max(0.001)),
+    };
     let frac = if duration > 0.0 {
         (position / duration) as f32
     } else {
@@ -1702,7 +1710,9 @@ fn playback_bar(app: &BzvibsApp) -> Element<'static, Message> {
             })
             .into()
     } else {
-        accent_slider(p, 0.0..=1.0, frac, Message::SeekChanged).into()
+        accent_slider(p, 0.0..=1.0, frac, Message::SeekChanged)
+            .on_release(Message::SeekReleased)
+            .into()
     };
 
     // The heart shows the current track's like state, unconfirmed taps
