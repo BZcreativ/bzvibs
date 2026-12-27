@@ -2,10 +2,9 @@
 //! key event so it can be tested without a window; the app maps each
 //! [`Shortcut`] onto a real command.
 //!
-//! Rule against swallowing typed input: a bare key that produces text (letters,
-//! digits, punctuation) is never a shortcut, and Ctrl must be held for letter
-//! and digit shortcuts. Space and the arrows are bare shortcuts only while
-//! the search field is not being typed into.
+//! Typed text is never swallowed: the app listens with
+//! `iced::keyboard::listen`, which only delivers keys that the focused widget
+//! did not take for itself.
 
 use iced::keyboard::Modifiers;
 use iced::keyboard::key::{Key, Named};
@@ -44,9 +43,8 @@ pub const TABLE: [(&str, &str); 13] = [
     ("Show shortcuts", "?"),
 ];
 
-/// Resolve a key event to a shortcut, or None when the key must reach the
-/// focused widget (typing) instead.
-pub fn resolve(key: &Key, mods: Modifiers, typing: bool) -> Option<Shortcut> {
+/// Resolve a key event to a shortcut, if it is one.
+pub fn resolve(key: &Key, mods: Modifiers) -> Option<Shortcut> {
     let named = |n: Named| matches!(key, Key::Named(k) if *k == n);
     let ch = |c: &str| match key {
         Key::Character(s) => s.eq_ignore_ascii_case(c),
@@ -76,10 +74,6 @@ pub fn resolve(key: &Key, mods: Modifiers, typing: bool) -> Option<Shortcut> {
     // Help is shift + '/', which arrives as the '?' character.
     if ch("?") {
         return Some(Shortcut::Help);
-    }
-    if typing {
-        // Never steal keys while the user types in a field.
-        return None;
     }
     if named(Named::Space) {
         Some(Shortcut::PlayPause)
@@ -113,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_letters_map_to_actions_while_typing_is_irrelevant() {
+    fn ctrl_letters_map_to_actions() {
         let cases = [
             ("k", Shortcut::FocusSearch),
             ("e", Shortcut::Equalizer),
@@ -125,26 +119,21 @@ mod tests {
         ];
         for (ch, want) in cases {
             let key = Key::Character(ch.into());
-            assert_eq!(resolve(&key, ctrl(), true), Some(want), "Ctrl+{ch}");
-            assert_eq!(resolve(&key, ctrl(), false), Some(want), "Ctrl+{ch}");
+            assert_eq!(resolve(&key, ctrl()), Some(want), "Ctrl+{ch}");
         }
     }
 
     #[test]
-    fn bare_letters_never_shortcut_so_typing_survives() {
-        for ch in ["a", "l", "m", "q", "z", "5"] {
-            let key = Key::Character(ch.into());
-            // Regardless of the typing flag, a bare letter must pass through.
-            assert_eq!(resolve(&key, plain(), true), None, "{ch}");
+    fn like_is_the_only_bare_letter_shortcut() {
+        for ch in ["a", "m", "q", "z", "5"] {
+            assert_eq!(resolve(&Key::Character(ch.into()), plain()), None, "{ch}");
         }
-        // 'L' is the like shortcut only when not typing.
         let l = Key::Character("l".into());
-        assert_eq!(resolve(&l, plain(), false), Some(Shortcut::Like));
-        assert_eq!(resolve(&l, plain(), true), None);
+        assert_eq!(resolve(&l, plain()), Some(Shortcut::Like));
     }
 
     #[test]
-    fn space_and_arrows_are_suppressed_while_typing() {
+    fn space_and_arrows_are_bare_shortcuts() {
         for (k, want) in [
             (Named::Space, Shortcut::PlayPause),
             (Named::ArrowLeft, Shortcut::SeekBack),
@@ -153,18 +142,17 @@ mod tests {
             (Named::ArrowDown, Shortcut::VolumeDown),
         ] {
             let key = Key::Named(k);
-            assert_eq!(resolve(&key, plain(), false), Some(want), "{k:?}");
-            assert_eq!(resolve(&key, plain(), true), None, "{k:?} while typing");
+            assert_eq!(resolve(&key, plain()), Some(want), "{k:?}");
         }
     }
 
     #[test]
-    fn help_needs_question_mark_and_is_not_a_typing_key() {
+    fn help_needs_question_mark() {
         let q = Key::Character("?".into());
-        assert_eq!(resolve(&q, Modifiers::SHIFT, true), Some(Shortcut::Help));
+        assert_eq!(resolve(&q, Modifiers::SHIFT), Some(Shortcut::Help));
         // An unrelated modified key resolves to nothing.
         let z = Key::Character("z".into());
-        assert_eq!(resolve(&z, ctrl(), false), None);
+        assert_eq!(resolve(&z, ctrl()), None);
     }
 
     #[test]

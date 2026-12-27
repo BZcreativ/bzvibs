@@ -366,9 +366,6 @@ pub struct BzvibsApp {
     pub active_chip: usize,
     /// `Some(name)` while the New playlist dialog is open.
     pub new_playlist: Option<String>,
-    /// Set while the user types in the search field; gates bare-key
-    /// shortcuts so typing is never intercepted.
-    pub typing: bool,
     /// True while the `?` shortcut overlay is open.
     pub help_open: bool,
     /// Volume before mute, restored on unmute.
@@ -477,7 +474,6 @@ impl Default for BzvibsApp {
             login_browser: None,
             active_chip: 0,
             new_playlist: None,
-            typing: false,
             help_open: false,
             mute_level: 1.0,
             auth_session: None,
@@ -1143,8 +1139,6 @@ impl BzvibsApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::NavSelected(s) => {
-                // Clicking navigation means the search field is not in use.
-                self.typing = false;
                 self.section = s;
                 return self.enter_feed(s);
             }
@@ -1159,8 +1153,6 @@ impl BzvibsApp {
                 }
             }
             Message::SearchQueryChanged(q) => {
-                // Typing in the field: bare-key shortcuts must not fire.
-                self.typing = true;
                 self.search_query = q;
             }
             Message::SearchSubmitted => {
@@ -1733,7 +1725,7 @@ impl BzvibsApp {
             }
             Message::KeyPressed(key, modifiers) => {
                 use shortcuts::Shortcut;
-                let Some(action) = shortcuts::resolve(&key, modifiers, self.typing) else {
+                let Some(action) = shortcuts::resolve(&key, modifiers) else {
                     return Task::none();
                 };
                 match action {
@@ -1764,13 +1756,20 @@ impl BzvibsApp {
                     }
                     Shortcut::Mute => self.toggle_mute(),
                     Shortcut::FocusSearch => {
-                        self.typing = true;
                         return iced::widget::operation::focus(SEARCH_INPUT_ID.to_string());
                     }
-                    Shortcut::Home => self.section = Section::Home,
-                    Shortcut::Explore => self.section = Section::Explore,
-                    Shortcut::Library => self.section = Section::Library,
-                    Shortcut::Equalizer => self.section = Section::Equalizer,
+                    Shortcut::Home => {
+                        return self.update(Message::NavSelected(Section::Home));
+                    }
+                    Shortcut::Explore => {
+                        return self.update(Message::NavSelected(Section::Explore));
+                    }
+                    Shortcut::Library => {
+                        return self.update(Message::NavSelected(Section::Library));
+                    }
+                    Shortcut::Equalizer => {
+                        return self.update(Message::NavSelected(Section::Equalizer));
+                    }
                     Shortcut::Like => {
                         // Same path as the heart in the player bar.
                         return self.update(Message::LikeToggled(None));
