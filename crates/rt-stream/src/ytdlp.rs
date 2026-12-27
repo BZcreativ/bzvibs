@@ -66,8 +66,8 @@ pub trait StreamResolver {
 /// Resolves itag 140 (audio-only m4a, decodable by symphonia) via yt-dlp.
 /// The binary is found through PATH (or the working directory on Windows).
 ///
-/// `cookie_path`, when set, is the signed-in session (see rt-api's
-/// resolver cookie file) offered as the **fallback**: the resolve runs
+/// `use_session` offers the signed-in session (see rt-api's resolver
+/// cookie file) as the **fallback**: the resolve runs
 /// anonymously first, because presenting a cookie switches yt-dlp onto
 /// the cookie-capable web-family clients, which for some accounts are
 /// currently SABR-walled — YouTube answers them with formats that carry
@@ -78,7 +78,7 @@ pub trait StreamResolver {
 /// with the cookie.
 #[derive(Debug, Clone, Default)]
 pub struct YtDlpResolver {
-    pub cookie_path: Option<std::path::PathBuf>,
+    pub use_session: bool,
 }
 
 impl YtDlpResolver {
@@ -181,10 +181,11 @@ impl StreamResolver for YtDlpResolver {
             let stderr = user_facing_stderr(&String::from_utf8_lossy(&output.stderr));
             // The bot wall is the one failure the session can clear:
             // retry once, authenticated, before this track is given up.
-            if let Some(cookie) = self.cookie_path.as_deref()
+            if self.use_session
                 && is_bot_wall(&stderr)
+                && let Some(cookie) = rt_api::oauth::resolver_cookie_file()
             {
-                let authed = proc::run_with_stdin_line(&id.watch_url(), Some(cookie))
+                let authed = proc::run_with_stdin_line(&id.watch_url(), Some(cookie.path()))
                     .await
                     .map_err(|e| ResolveError::NotRunnable(e.to_string()))?;
                 if !authed.status.success() {

@@ -604,33 +604,42 @@ fn resolver_cookie_path() -> Option<std::path::PathBuf> {
         .map(|base| base.join("bzvibs").join("resolver-cookies.txt"))
 }
 
-/// Refresh the Netscape cookie file the stream resolver authenticates
-/// with, straight from the stored session. Called per resolve, so a
-/// re-sign-in is picked up with no invalidation plumbing. `None` when
-/// there is no session — any stale file from a since-disconnected
-/// account is removed, so the resolver never presents a dead cookie. The
-/// file lives user-profile-local (per-account ACL) and carries the same
-/// session credential the fallback file already may, so it is no new
-/// exposure.
-pub fn resolver_cookie_file() -> Option<std::path::PathBuf> {
-    let path = resolver_cookie_path()?;
-    match load_browser_cookie() {
-        Some(cookie) => {
-            let content = netscape_cookie_file(&cookie);
-            // Rewrite only on drift: a resolve happens per track load,
-            // and the common case must stay a stat, not a write.
-            if std::fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                std::fs::write(&path, content).ok()?;
-            }
-            Some(path)
+/// The session as a cookie file for one resolver run, deleted on drop: it
+/// is plaintext, so it exists only while yt-dlp needs it.
+pub struct ResolverCookieFile(std::path::PathBuf);
+
+impl ResolverCookieFile {
+    fn write(path: std::path::PathBuf, cookie: &str) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-        None => {
-            let _ = std::fs::remove_file(&path);
-            None
-        }
+        // Built first, so a write that fails halfway is cleaned up too.
+        let file = ResolverCookieFile(path);
+        std::fs::write(&file.0, netscape_cookie_file(cookie))?;
+        Ok(file)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ResolverCookieFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Write the stored session out for one resolver run. `None` when there is
+/// no session or the file cannot be written.
+pub fn resolver_cookie_file() -> Option<ResolverCookieFile> {
+    ResolverCookieFile::write(resolver_cookie_path()?, &load_browser_cookie()?).ok()
+}
+
+/// Delete a cookie file left by a crash, or by an older build that kept it.
+pub fn remove_resolver_cookie_file() {
+    if let Some(path) = resolver_cookie_path() {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -843,10 +852,7 @@ pub fn clear_browser_cookie() {
     if let Some(path) = legacy_cookie_file() {
         let _ = std::fs::remove_file(path);
     }
-    // The resolver's copy authenticates nothing without a session.
-    if let Some(path) = resolver_cookie_path() {
-        let _ = std::fs::remove_file(path);
-    }
+    remove_resolver_cookie_file();
 }
 
 /// Persist the OAuth client id and secret in the OS credential store. The
@@ -919,6 +925,21 @@ pub fn clear_token() -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_resolver_cookie_file_lasts_only_as_long_as_its_guard() {
+        let dir = std::env::temp_dir().join(format!("rt-resolver-cookie-{}", std::process::id()));
+        let path = dir.join("resolver-cookies.txt");
+        let file = ResolverCookieFile::write(path.clone(), "SAPISID=abc").unwrap();
+        assert!(
+            std::fs::read_to_string(file.path())
+                .unwrap()
+                .contains("SAPISID\tabc")
+        );
+        drop(file);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_shorter_cookie_leaves_no_slice_of_the_longer_one() {
