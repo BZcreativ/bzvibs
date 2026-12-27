@@ -178,9 +178,9 @@ impl canvas::Program<Message> for EqFaders {
             },
         );
 
-        for i in 0..BANDS {
+        for (i, gain) in self.gains.iter().enumerate() {
             let x = band_center_x(&local, i);
-            let gain = self.gains[i].clamp(-GAIN_RANGE, GAIN_RANGE);
+            let gain = gain.clamp(-GAIN_RANGE, GAIN_RANGE);
             let y = y_for_gain(&local, gain);
 
             // Track.

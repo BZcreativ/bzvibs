@@ -7,6 +7,7 @@
 use crate::ytdlp::ResolvedStream;
 use std::io;
 use std::net::{IpAddr, ToSocketAddrs};
+use std::time::Duration;
 use url::Url;
 
 #[derive(Debug, thiserror::Error)]
@@ -29,8 +30,13 @@ pub enum FetchError {
     TooManyRedirects,
 }
 
-fn client() -> reqwest::Result<reqwest::Client> {
+/// How long the CDN may take to connect, and to send its next bytes.
+const STALL: Duration = Duration::from_secs(10);
+
+fn client(stall: Duration) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
+        .connect_timeout(stall)
+        .read_timeout(stall)
         // Redirects are followed by hand below, one guarded hop at a time.
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -138,7 +144,7 @@ pub async fn fetch_full(
     resolved: &ResolvedStream,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>, FetchError> {
-    let client = client()?;
+    let client = client(STALL)?;
 
     // Probe the total size with a one-byte range; Content-Range carries
     // "bytes 0-0/<total>".
@@ -191,10 +197,7 @@ pub async fn fetch_full(
                 Err(FetchError::Http(e)) => last_err = Some(e),
                 Err(e) => return Err(e),
             }
-            tokio::time::sleep(std::time::Duration::from_millis(
-                300 * u64::from(attempt + 1),
-            ))
-            .await;
+            tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt + 1))).await;
         }
         let bytes = chunk.ok_or_else(|| {
             last_err
@@ -223,6 +226,18 @@ mod tests {
 
     fn base() -> Url {
         Url::parse("https://rr3---sn-aigl6ner.googlevideo.com/videoplayback?old=1").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_server_that_goes_silent_is_an_error_not_a_hang() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", silent.local_addr().unwrap());
+        let sent = client(Duration::from_millis(100))
+            .unwrap()
+            .get(url)
+            .send()
+            .await;
+        assert!(sent.unwrap_err().is_timeout());
     }
 
     #[test]

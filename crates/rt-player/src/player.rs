@@ -10,7 +10,7 @@ use rt_audio::{Player, decode, linear_resample};
 use rt_stream::{FetchError, ResolvedStream, StreamResolver, VideoId, YtDlpResolver, fetch_full};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +23,9 @@ pub const RESUME_TAIL_SECS: f64 = 5.0;
 /// long liked list can hold several dead videos back to back; an outage
 /// must not skip the whole queue.
 const MAX_CONSECUTIVE_SKIPS: usize = 5;
+
+/// How often to look for an output device while there is none.
+const DEVICE_RETRY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransportState {
@@ -65,11 +68,14 @@ fn download_permille(done: u64, total: u64) -> u16 {
     }
 }
 
-/// Telemetry for one in-flight load: the loader thread writes it, the
-/// engine's tick reads it. Relaxed orderings suffice — pure display data.
+/// One in-flight load, shared by the engine and the loader thread: progress
+/// goes one way, cancellation the other. Relaxed orderings suffice — no
+/// other data depends on them.
 struct LiveLoad {
     stage: AtomicU8,
     permille: AtomicU16,
+    /// Set by the engine once nobody waits for this load any more.
+    cancelled: AtomicBool,
 }
 
 impl LiveLoad {
@@ -77,7 +83,28 @@ impl LiveLoad {
         Arc::new(LiveLoad {
             stage: AtomicU8::new(LoadStage::Resolving as u8),
             permille: AtomicU16::new(PERMILLE_NONE),
+            cancelled: AtomicBool::new(false),
         })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    async fn until_cancelled(&self) {
+        while !self.cancelled.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Run `work` unless this load is cancelled first: `None`, with the
+    /// work dropped where it stood.
+    async fn unless_cancelled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.until_cancelled() => None,
+            done = work => Some(done),
+        }
     }
 
     fn set_stage(&self, stage: LoadStage) {
@@ -98,7 +125,7 @@ impl LiveLoad {
         let permille = self.permille.load(Ordering::Relaxed);
         LoadProgress {
             stage,
-            frac: (permille != PERMILLE_NONE).then(|| permille as f32 / 1000.0),
+            frac: (permille != PERMILLE_NONE).then_some(permille as f32 / 1000.0),
         }
     }
 }
@@ -204,16 +231,24 @@ pub struct RestoredQueue {
     pub position_secs: f64,
 }
 
+/// The visualizer's end of the output, replaced when the device is. The
+/// mutex is never touched by the audio callback.
+struct Tap {
+    samples: Option<rtrb::Consumer<f32>>,
+    rate: u32,
+}
+
 struct BootInfo {
     eq: Option<rt_audio::EqHandle>,
-    tap: Option<rtrb::Consumer<f32>>,
-    rate: u32,
+    tap: Arc<Mutex<Tap>>,
 }
 
 enum Internal {
     Loaded {
         video_id: String,
         samples: Arc<Vec<f32>>,
+        /// The format the samples were brought to.
+        layout: Layout,
     },
     LoadFailed {
         video_id: String,
@@ -221,12 +256,12 @@ enum Internal {
     },
 }
 
-/// One load request: (video id, sample rate, channel count, answer
-/// channel, live progress handle).
-type Job = (String, u32, u16, Sender<Internal>, Arc<LiveLoad>);
+/// One load request: (video id, device format, answer channel, live
+/// progress handle).
+type Job = (String, Layout, Sender<Internal>, Arc<LiveLoad>);
 
 /// The output device's format.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Layout {
     rate: u32,
     channels: u16,
@@ -239,10 +274,7 @@ pub struct PlayerHandle {
     /// Clone of the engine's EQ handle, handed back during spawn; None only
     /// when the output device failed to open before the handshake.
     eq: Option<rt_audio::EqHandle>,
-    /// The visualizer tap consumer (callback-side producer). Mutex is
-    /// UI-side only; the audio callback never touches it.
-    tap: Option<Arc<std::sync::Mutex<rtrb::Consumer<f32>>>>,
-    device_rate: u32,
+    tap: Arc<Mutex<Tap>>,
 }
 
 impl PlayerHandle {
@@ -258,19 +290,17 @@ impl PlayerHandle {
         let boot = boot_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|e| format!("engine boot handshake: {e}"))?;
-        let rate = boot.rate;
         Ok(PlayerHandle {
             tx,
             status,
             eq: boot.eq,
-            tap: boot.tap.map(|t| Arc::new(std::sync::Mutex::new(t))),
-            device_rate: rate,
+            tap: boot.tap,
         })
     }
 
     /// The output device sample rate (the tap's rate).
     pub fn device_rate(&self) -> u32 {
-        self.device_rate
+        self.tap.lock().map_or(44_100, |tap| tap.rate)
     }
 
     /// Live EQ control: store new gains from any thread; the audio callback
@@ -282,8 +312,10 @@ impl PlayerHandle {
     /// Drain up to `buf.len()` samples from the tap, returning the count.
     /// Call from the UI tick; safe at any rate.
     pub fn drain_tap(&self, buf: &mut [f32]) -> usize {
-        let Some(tap) = &self.tap else { return 0 };
-        let Ok(mut consumer) = tap.lock() else {
+        let Ok(mut tap) = self.tap.lock() else {
+            return 0;
+        };
+        let Some(consumer) = tap.samples.as_mut() else {
             return 0;
         };
         let mut n = 0;
@@ -383,12 +415,34 @@ fn is_unavailable(error: &str) -> bool {
     .any(|needle| error.contains(needle))
 }
 
+/// The next track that can play. One already known to be gone is looked
+/// past: the one after it is what the queue will need.
+fn next_playable<'a>(queue: &'a TrackQueue, known_bad: &HashSet<String>) -> Option<&'a Track> {
+    queue.upcoming().find(|t| !known_bad.contains(&t.video_id))
+}
+
+/// Whether a track's decoded audio is worth its memory (some 80 MB): the
+/// standing track, the one before it, and the one prefetched.
+fn worth_keeping(video_id: &str, queue: &TrackQueue, known_bad: &HashSet<String>) -> bool {
+    [
+        queue.previous(),
+        queue.current(),
+        next_playable(queue, known_bad),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|t| t.video_id == video_id)
+}
+
 /// The engine's state, owned by its thread. Everything the deck touches
 /// lives here, so "stand on the current track" and "that one failed" are
 /// written once instead of once per entry point.
 struct Engine {
     player: Player,
     layout: Layout,
+    tap: Arc<Mutex<Tap>>,
+    /// When to try again to open an output device, while there is none.
+    reopen_at: Option<Instant>,
     queue: Option<TrackQueue>,
     feeder: Option<Feeder>,
     status: Arc<Mutex<Status>>,
@@ -406,8 +460,8 @@ struct Engine {
     /// and a pause pressed while a track is still loading holds until it is
     /// in.
     intent_paused: bool,
-    /// Where the track being loaded should stand once it is in.
-    resume: Option<f64>,
+    /// Where the track being loaded should stand once it is in, in seconds.
+    resume: f64,
     /// Load failures in a row on the current queue.
     failures: usize,
     /// Sequence number of the next notice.
@@ -440,6 +494,18 @@ impl Engine {
         self.queue.as_ref().and_then(|q| q.current()).cloned()
     }
 
+    /// Give up every load but `wanted`'s: the loader takes one at a time, and
+    /// the track standing now must not queue behind tracks already left.
+    fn cancel_loads_except(&mut self, wanted: &str) {
+        self.pending.retain(|id, live| {
+            let keep = id == wanted;
+            if !keep {
+                live.cancel();
+            }
+            keep
+        });
+    }
+
     /// Hand a track to the loader, once per video id.
     fn load(&mut self, track: &Track) {
         if self.pending.contains_key(&track.video_id) {
@@ -449,17 +515,17 @@ impl Engine {
         self.pending.insert(track.video_id.clone(), live.clone());
         let _ = self.jobs.send((
             track.video_id.clone(),
-            self.layout.rate,
-            self.layout.channels,
+            self.layout,
             self.loaded.clone(),
             live,
         ));
     }
 
-    /// Put decoded samples on the device. `resume` stands paused at that
-    /// position instead of playing from the start.
-    fn install(&mut self, samples: Arc<Vec<f32>>, resume: Option<f64>) {
-        self.resume = None;
+    /// Put decoded samples on the device, standing `at` seconds in, and play
+    /// them unless the user wants silence.
+    fn install(&mut self, samples: Arc<Vec<f32>>, at: f64) {
+        self.resume = 0.0;
+        let paused = self.intent_paused;
         let mut feeder = Feeder {
             samples,
             channels: self.layout.channels as usize,
@@ -480,22 +546,19 @@ impl Engine {
             feeder.feed(&mut self.player);
         }
         let duration = feeder.frames_total() / self.layout.rate as f64;
-        let position_secs = match resume {
-            Some(at) => {
-                let at = resume_position(at, duration);
-                feeder.seek_fraction(&mut self.player, (at / duration) as f32);
-                self.player.pause();
-                at
-            }
-            None => {
-                self.player.resume();
-                0.0
-            }
-        };
+        let position_secs = resume_position(at, duration);
+        if position_secs > 0.0 {
+            feeder.seek_fraction(&mut self.player, (position_secs / duration) as f32);
+        }
+        if paused {
+            self.player.pause();
+        } else {
+            self.player.resume();
+        }
         if let Ok(mut s) = self.status.lock() {
             s.duration_secs = duration;
             s.position_secs = position_secs;
-            s.transport = if resume.is_some() {
+            s.transport = if paused {
                 TransportState::Paused
             } else {
                 TransportState::Playing
@@ -505,16 +568,16 @@ impl Engine {
         self.feeder = Some(feeder);
     }
 
-    /// Stand on the queue's current track: mark it loading, then install it
-    /// from the prefetch cache or hand it to the loader.
-    fn play_current(&mut self, resume: Option<f64>) {
+    /// Stand on the queue's current track, `at` seconds in: mark it loading,
+    /// then install it from the prefetch cache or hand it to the loader.
+    fn play_current(&mut self, at: f64) {
         let Some(track) = self.current() else {
             return;
         };
         self.feeder = None;
         self.player.pause();
         self.player.request_flush();
-        self.resume = resume;
+        self.resume = at;
         if let Ok(mut s) = self.status.lock() {
             s.current = Some(track.clone());
             s.transport = TransportState::Loading(track.title.clone());
@@ -529,25 +592,25 @@ impl Engine {
             s.error = None;
         }
         self.publish();
+        self.cancel_loads_except(&track.video_id);
         if let Some(hit) = self.cache.get(&track.video_id).cloned() {
-            self.install(hit, resume);
+            self.install(hit, at);
         } else {
             self.load(&track);
         }
     }
 
-    /// Stand on the queue's current track, paused at `resume` when given.
+    /// Stand on the queue's current track, `at` seconds in.
     /// Tracks already known not to load are stepped over without asking the
     /// loader again, until one is worth asking or the queue runs out.
-    fn stand(&mut self, resume: Option<f64>) {
-        let mut resume = resume;
+    fn stand(&mut self, mut at: f64) {
         while let Some(track) = self.current() {
             if !self.known_bad.contains(&track.video_id) {
-                self.play_current(resume);
+                self.play_current(at);
                 return;
             }
             // Whatever comes next starts from its beginning.
-            resume = resume.map(|_| 0.0);
+            at = 0.0;
             self.failures += 1;
             if !self.step_past(&track, "it would not load") {
                 return;
@@ -591,7 +654,7 @@ impl Engine {
         self.known_bad.insert(failed.video_id.clone());
         self.failures += 1;
         if self.step_past(&failed, &error) {
-            self.stand(self.intent_paused.then_some(0.0));
+            self.stand(0.0);
         }
     }
 
@@ -637,15 +700,23 @@ impl Engine {
 
     fn message(&mut self, msg: Internal) {
         match msg {
-            Internal::Loaded { video_id, samples } => {
+            // Brought to the format of a device since replaced; the track was
+            // asked for again if it is still wanted.
+            Internal::Loaded { layout, .. } if layout != self.layout => {}
+            Internal::Loaded {
+                video_id, samples, ..
+            } => {
                 self.pending.remove(&video_id);
                 self.cache.insert(video_id.clone(), samples.clone());
+                if let Some(q) = self.queue.as_ref() {
+                    self.cache
+                        .retain(|id, _| worth_keeping(id, q, &self.known_bad));
+                }
                 // install() clears the loading indicator; a stale result
                 // (this track was overtaken) leaves the standing track's
                 // progress alone.
                 if concerns_current(&video_id, self.current().as_ref()) {
-                    let resume = self.intent_paused.then(|| self.resume.unwrap_or(0.0));
-                    self.install(samples, resume);
+                    self.install(samples, self.resume);
                     // This one plays: the refusals before it no longer count.
                     self.failures = 0;
                 }
@@ -685,7 +756,7 @@ impl Engine {
                 self.intent_paused = false;
                 self.failures = 0;
                 self.known_bad.clear();
-                self.stand(None);
+                self.stand(0.0);
             }
             Cmd::SyncQueue(tracks) => {
                 if let Some(q) = self.queue.as_mut() {
@@ -705,7 +776,7 @@ impl Engine {
                 self.failures = 0;
                 self.known_bad.clear();
                 self.publish();
-                self.stand(Some(restored.position_secs));
+                self.stand(restored.position_secs);
             }
             Cmd::Pause => self.set_paused(true),
             Cmd::Resume => self.set_paused(false),
@@ -716,11 +787,12 @@ impl Engine {
                     .map(|s| s.transport == TransportState::Stopped)
                     .unwrap_or(true);
                 if stopped {
-                    // Nothing is in to hold or release (a queue that ran out,
-                    // a session that never played); the next queue starts by
-                    // itself. Releasing the device here would only run it on
-                    // an empty ring.
+                    // The queue ran out or gave up: play the track it still
+                    // stands on again, with every refusal forgiven.
                     self.intent_paused = false;
+                    self.failures = 0;
+                    self.known_bad.clear();
+                    self.stand(0.0);
                 } else {
                     self.set_paused(!self.intent_paused);
                 }
@@ -733,7 +805,7 @@ impl Engine {
                     .map(|q| if forward { q.advance() } else { q.go_back() });
                 match outcome {
                     Some(AdvanceOutcome::Play(_)) | Some(AdvanceOutcome::SameTrack) => {
-                        self.stand(self.intent_paused.then_some(0.0));
+                        self.stand(0.0);
                     }
                     Some(AdvanceOutcome::Stop) => self.stop(None),
                     None => {}
@@ -771,6 +843,9 @@ impl Engine {
     /// Feeder tick: top up the ring, mirror position, detect the end of a
     /// track, and keep the next one prefetched.
     fn tick(&mut self) {
+        if self.player.device_lost() {
+            self.replace_device();
+        }
         self.publish_load_progress();
         let Some(f) = self.feeder.as_mut() else {
             return;
@@ -795,7 +870,7 @@ impl Engine {
                 AdvanceOutcome::Stop => None,
             });
             if next.is_some() {
-                self.stand(None);
+                self.stand(0.0);
             } else {
                 self.stop(None);
             }
@@ -804,16 +879,71 @@ impl Engine {
         }
     }
 
+    /// The output device is gone or no longer the default: move playback to
+    /// the one that is, where it stood. With none to be had, say so and keep
+    /// looking.
+    fn replace_device(&mut self) {
+        if self.reopen_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        let first_try = self.reopen_at.is_none();
+        let mut player = match self.player.reopen() {
+            Ok(player) => player,
+            Err(e) => {
+                self.reopen_at = Some(Instant::now() + DEVICE_RETRY);
+                if first_try && let Ok(mut s) = self.status.lock() {
+                    s.error = Some(format!("output device: {e}"));
+                    s.error_seq = s.error_seq.wrapping_add(1);
+                }
+                return;
+            }
+        };
+        if !first_try && let Ok(mut s) = self.status.lock() {
+            s.error = None;
+        }
+        self.reopen_at = None;
+        let device = player.spec();
+        let layout = Layout {
+            rate: device.rate,
+            channels: device.channels,
+        };
+        if let Ok(mut tap) = self.tap.lock() {
+            *tap = Tap {
+                samples: player.take_tap(),
+                rate: layout.rate,
+            };
+        }
+        let standing = self
+            .feeder
+            .take()
+            .map(|f| (f.position_secs(&self.player), f.samples));
+        self.player = player;
+        let same_layout = layout == self.layout;
+        self.layout = layout;
+        if !same_layout {
+            // Everything decoded or on its way is in the old format.
+            self.cache.clear();
+            self.cancel_loads_except("");
+        }
+        match standing {
+            Some((at, samples)) if same_layout => self.install(samples, at),
+            Some((at, _)) => self.play_current(at),
+            None if !same_layout && self.loading() => self.play_current(self.resume),
+            None => {}
+        }
+    }
+
+    fn loading(&self) -> bool {
+        self.status
+            .lock()
+            .is_ok_and(|s| matches!(s.transport, TransportState::Loading(_)))
+    }
+
     /// Mirror the standing track's load telemetry into the status. Only the
     /// track now standing counts: a prefetch still running after the user
     /// clicked something else keeps loading unseen.
     fn publish_load_progress(&mut self) {
-        let loading = self
-            .status
-            .lock()
-            .map(|s| matches!(s.transport, TransportState::Loading(_)))
-            .unwrap_or(false);
-        if !loading {
+        if !self.loading() {
             return;
         }
         let progress = self
@@ -825,14 +955,12 @@ impl Engine {
         }
     }
 
-    /// Keep the next track that can play one resolve ahead of the queue. A
-    /// track already known to be gone is looked past: the one after it is
-    /// what the queue will need.
+    /// Keep the next track that can play one resolve ahead of the queue.
     fn prefetch(&mut self) {
         let next = self
             .queue
             .as_ref()
-            .and_then(|q| q.upcoming().find(|t| !self.known_bad.contains(&t.video_id)))
+            .and_then(|q| next_playable(q, &self.known_bad))
             .cloned();
         let Some(next) = next else {
             return;
@@ -868,8 +996,10 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
             }
             let _ = boot.send(BootInfo {
                 eq: None,
-                tap: None,
-                rate: 44_100,
+                tap: Arc::new(Mutex::new(Tap {
+                    samples: None,
+                    rate: 44_100,
+                })),
             });
             return;
         }
@@ -879,10 +1009,13 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
     // Stay paused until the first track installs: an unpaused empty ring
     // starves callbacks at boot (measured as spurious underruns).
     player.pause();
+    let tap = Arc::new(Mutex::new(Tap {
+        samples: player.take_tap(),
+        rate: device.rate,
+    }));
     let _ = boot.send(BootInfo {
         eq: Some(player.eq_handle()),
-        tap: player.take_tap(),
-        rate: device.rate,
+        tap: tap.clone(),
     });
 
     let (itx, irx) = std::sync::mpsc::channel::<Internal>();
@@ -904,23 +1037,21 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
                     return;
                 }
             };
-            while let Ok((video_id, rate, channels, itx, live)) = job_rx.recv() {
+            rt_api::oauth::remove_resolver_cookie_file();
+            while let Ok((video_id, layout, itx, live)) = job_rx.recv() {
                 let msg = match VideoId::parse(&video_id) {
                     Ok(id) => {
-                        // The signed-in session is offered as the resolve
-                        // fallback: anonymous first (the default clients
-                        // still serve direct URLs), then the session when
-                        // YouTube's bot wall answers instead.
-                        let resolver = YtDlpResolver {
-                            cookie_path: rt_api::oauth::resolver_cookie_file(),
-                        };
+                        let resolver = YtDlpResolver { use_session: true };
                         let cache_dir = rt_config::resolve_cache::resolve_dir();
-                        match rt.block_on(load_track(
-                            &resolver, &id, rate, channels, &live, &cache_dir,
-                        )) {
+                        let load = load_track(&resolver, &id, layout, &live, &cache_dir);
+                        let Some(loaded) = rt.block_on(live.unless_cancelled(load)) else {
+                            continue;
+                        };
+                        match loaded {
                             Ok(samples) => Internal::Loaded {
                                 video_id: id.as_str().to_string(),
                                 samples: Arc::new(samples),
+                                layout,
                             },
                             Err(e) => Internal::LoadFailed {
                                 video_id: id.as_str().to_string(),
@@ -944,6 +1075,8 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
             rate: device.rate,
             channels: device.channels,
         },
+        tap,
+        reopen_at: None,
         queue: None,
         feeder: None,
         status,
@@ -953,7 +1086,7 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
         jobs: job_tx,
         loaded: itx,
         intent_paused: false,
-        resume: None,
+        resume: 0.0,
         failures: 0,
         notice_seq: 0,
     };
@@ -988,8 +1121,7 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
 async fn load_track<R: StreamResolver>(
     resolver: &R,
     id: &VideoId,
-    device_rate: u32,
-    device_channels: u16,
+    device: Layout,
     live: &LiveLoad,
     cache_dir: &std::path::Path,
 ) -> Result<Vec<f32>, String> {
@@ -1010,7 +1142,7 @@ async fn load_track<R: StreamResolver>(
         live.set_stage(LoadStage::Fetching);
         let mut err =
             match fetch_full(&resolved, |done, total| live.set_progress(done, total)).await {
-                Ok(bytes) => return decode_to_device(bytes, device_rate, device_channels, live),
+                Ok(bytes) => return decode_to_device(bytes, device, live),
                 Err(e) => e,
             };
         // One same-URL retry for a dropped connection. Anything pointing at
@@ -1019,7 +1151,7 @@ async fn load_track<R: StreamResolver>(
         if matches!(err, FetchError::Http(_)) {
             tokio::time::sleep(Duration::from_millis(500)).await;
             err = match fetch_full(&resolved, |done, total| live.set_progress(done, total)).await {
-                Ok(bytes) => return decode_to_device(bytes, device_rate, device_channels, live),
+                Ok(bytes) => return decode_to_device(bytes, device, live),
                 Err(e) => e,
             };
         }
@@ -1032,14 +1164,9 @@ async fn load_track<R: StreamResolver>(
 /// Decode a fetched track and bring it to the device's layout, with the
 /// decode stage on the live handle so the indicator does not sit on a
 /// finished fetch.
-fn decode_to_device(
-    bytes: Vec<u8>,
-    device_rate: u32,
-    device_channels: u16,
-    live: &LiveLoad,
-) -> Result<Vec<f32>, String> {
+fn decode_to_device(bytes: Vec<u8>, device: Layout, live: &LiveLoad) -> Result<Vec<f32>, String> {
     live.set_stage(LoadStage::Decoding);
-    decoded_to_device(bytes, device_rate, device_channels)
+    decoded_to_device(bytes, device.rate, device.channels)
 }
 
 /// The resolved stream for a load: a cache entry within its TTL answers
@@ -1198,6 +1325,18 @@ mod tests {
     }
 
     #[test]
+    fn only_the_standing_track_and_its_neighbours_keep_their_audio() {
+        let ids = ["a", "b", "c", "dead", "e", "f"];
+        let queue = TrackQueue::new(ids.map(track).to_vec(), 2);
+        let known_bad = HashSet::from(["dead".to_string()]);
+        let kept: Vec<&str> = ids
+            .into_iter()
+            .filter(|id| worth_keeping(id, &queue, &known_bad))
+            .collect();
+        assert_eq!(kept, ["b", "c", "e"]);
+    }
+
+    #[test]
     fn download_permille_maps_clamps_and_stays_unknown_without_a_total() {
         // The whole file: 1000.
         assert_eq!(download_permille(1_000, 1_000), 1000);
@@ -1238,6 +1377,18 @@ mod tests {
                 frac: Some(1.0)
             }
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_load_drops_work_that_would_never_end() {
+        let live = LiveLoad::new();
+        let load = live.unless_cancelled(std::future::pending::<()>());
+        let (outcome, ()) = tokio::join!(load, async { live.cancel() });
+        assert_eq!(outcome, None);
+        // Cancelled while still queued: the work never starts.
+        let started = async { panic!("must not run") };
+        assert_eq!(live.unless_cancelled(started).await, None::<()>);
+        assert_eq!(LiveLoad::new().unless_cancelled(async { 7 }).await, Some(7));
     }
 
     #[test]

@@ -240,6 +240,33 @@ fn sidebar(app: &BzvibsApp) -> Element<'static, Message> {
                 .spacing(2),
             );
         }
+        AuthState::Unreachable => {
+            auth_col = auth_col.push(
+                column![
+                    text("Couldn't connect to your account")
+                        .size(11)
+                        .color(p.text_dim),
+                    row![
+                        text_button(
+                            p,
+                            "Retry".into(),
+                            ButtonKind::Primary,
+                            true,
+                            Message::AuthRetryPressed,
+                        ),
+                        text_button(
+                            p,
+                            "Disconnect".into(),
+                            ButtonKind::Ghost,
+                            true,
+                            Message::AuthDisconnectPressed,
+                        ),
+                    ]
+                    .spacing(6),
+                ]
+                .spacing(6),
+            );
+        }
         AuthState::SignedIn { playlists } => {
             auth_col = auth_col.push(text("● Signed in").size(11).color(p.accent));
             let mut list = column![].spacing(4);
@@ -643,6 +670,22 @@ fn library_stage(app: &BzvibsApp) -> Element<'static, Message> {
             .padding(24)
             .into()
         }
+        AuthState::Unreachable => column![
+            text("Library").size(24).color(p.text),
+            text("Couldn't connect to your account. Your sign-in is kept.")
+                .size(12)
+                .color(p.text_dim),
+            text_button(
+                p,
+                "Retry".into(),
+                ButtonKind::Primary,
+                true,
+                Message::AuthRetryPressed,
+            ),
+        ]
+        .spacing(14)
+        .padding(24)
+        .into(),
         _ => {
             // The sign-in cards themselves mount in `stage`, so they show
             // on every section; this arm keeps the prompt and the button.

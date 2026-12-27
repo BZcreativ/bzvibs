@@ -108,6 +108,12 @@ impl TrackQueue {
         after.iter().map(|&i| &self.tracks[i])
     }
 
+    /// The turn before the current one.
+    pub fn previous(&self) -> Option<&Track> {
+        let before = self.cursor.checked_sub(1)?;
+        self.order.get(before).map(|&i| &self.tracks[i])
+    }
+
     /// The tracks in list order.
     pub fn tracks(&self) -> &[Track] {
         &self.tracks

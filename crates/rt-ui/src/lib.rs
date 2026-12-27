@@ -34,6 +34,7 @@ use iced::{Element, Task};
 use rt_api::feed::Action;
 use rt_api::{ApiClient, Destination, More, Page, PlaylistBrief, Reader, Target, Track, TrackPage};
 use rt_config::session::{QueueSource, Repeat as SavedRepeat, Session};
+use rt_config::ui_prefs::{EqPrefs, UiPrefs};
 use rt_player::{Cmd, Notice, PlayerHandle, RestoredQueue, Status};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -92,6 +93,22 @@ fn decode_artwork(bytes: &[u8]) -> std::result::Result<iced::widget::image::Hand
         picture.height(),
         picture.into_raw(),
     ))
+}
+
+/// Sign in with whichever credential is stored: the browser cookie (the
+/// primary path) before the OAuth token.
+async fn restore_sign_in()
+-> std::result::Result<(Arc<rt_api::AuthedClient>, Vec<PlaylistBrief>), String> {
+    let client = if let Some(cookie) = rt_api::load_browser_cookie() {
+        rt_api::AuthedClient::from_browser_cookie(&cookie).await?
+    } else {
+        let token = rt_api::load_token()
+            .map_err(|e| format!("credential store: {e}"))?
+            .ok_or("no stored sign-in")?;
+        rt_api::AuthedClient::new(token).map_err(|e| e.to_string())?
+    };
+    let playlists = client.playlists().await.map_err(|e| e.to_string())?;
+    Ok((Arc::new(client), playlists))
 }
 
 /// Re-exported so the binary crate needs no direct iced dependency.
@@ -229,6 +246,12 @@ pub enum Message {
     AuthSessionArrived(std::result::Result<Arc<rt_api::SignInSession>, String>),
     AuthCompleted(std::result::Result<(Arc<rt_api::AuthedClient>, Vec<PlaylistBrief>), String>),
     AuthDisconnectPressed,
+    /// Try the stored sign-in again.
+    AuthRetryPressed,
+    /// The stored sign-in was used, or could not be.
+    SignInRestored(std::result::Result<(Arc<rt_api::AuthedClient>, Vec<PlaylistBrief>), String>),
+    /// The account's playlists, read again after one was created.
+    PlaylistsRefreshed(std::result::Result<Vec<PlaylistBrief>, String>),
     /// Run the starter-mix search for a sidebar playlist / mood tile.
     MoodSearch(String),
     /// Select one of the right-panel filter chips.
@@ -311,12 +334,12 @@ pub struct EqUiState {
     pub save_name: String,
 }
 
-impl Default for EqUiState {
-    fn default() -> Self {
+impl From<&EqPrefs> for EqUiState {
+    fn from(saved: &EqPrefs) -> Self {
         EqUiState {
-            enabled: true,
-            gains_db: [0.0; 8],
-            preset_name: "Flat".into(),
+            enabled: saved.enabled,
+            gains_db: saved.gains_db.map(|gain| gain.clamp(-12.0, 12.0)),
+            preset_name: saved.preset_name.clone(),
             user_presets: Vec::new(),
             save_name: String::new(),
         }
@@ -343,6 +366,9 @@ pub enum AuthState {
     SignedIn {
         playlists: Vec<PlaylistBrief>,
     },
+    /// A stored sign-in that could not be used this time; it is kept, and
+    /// tried again when asked.
+    Unreachable,
 }
 
 pub struct BzvibsApp {
@@ -354,7 +380,9 @@ pub struct BzvibsApp {
     pub repeat: Repeat,
     pub volume: f32,
     pub theme_index: usize,
-    pub prefs: rt_config::ui_prefs::UiPrefs,
+    pub prefs: UiPrefs,
+    /// The preferences as last written, so only a change is saved.
+    prefs_saved: UiPrefs,
     pub eq: EqUiState,
     pub lyrics: Option<LyricsState>,
     lyrics_loading_for: Option<String>,
@@ -366,9 +394,6 @@ pub struct BzvibsApp {
     pub active_chip: usize,
     /// `Some(name)` while the New playlist dialog is open.
     pub new_playlist: Option<String>,
-    /// Set while the user types in the search field; gates bare-key
-    /// shortcuts so typing is never intercepted.
-    pub typing: bool,
     /// True while the `?` shortcut overlay is open.
     pub help_open: bool,
     /// Volume before mute, restored on unmute.
@@ -444,7 +469,8 @@ pub struct BzvibsApp {
 
 impl Default for BzvibsApp {
     fn default() -> Self {
-        BzvibsApp {
+        let prefs = rt_config::ui_prefs::load();
+        let mut app = BzvibsApp {
             section: match std::env::var("RT_SECTION").as_deref() {
                 Ok("equalizer") => Section::Equalizer,
                 Ok("explore") => Section::Explore,
@@ -460,10 +486,11 @@ impl Default for BzvibsApp {
             theme_index: std::env::var("RT_THEME")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .map(|i| i % theme::THEMES.len())
-                .unwrap_or(0),
-            prefs: rt_config::ui_prefs::load(),
-            eq: EqUiState::default(),
+                .unwrap_or(prefs.theme)
+                % theme::THEMES.len(),
+            eq: EqUiState::from(&prefs.eq),
+            prefs_saved: prefs.clone(),
+            prefs,
             lyrics: None,
             lyrics_loading_for: None,
             spectrum: vec![0.0; rt_audio::BAND_COUNT],
@@ -477,7 +504,6 @@ impl Default for BzvibsApp {
             login_browser: None,
             active_chip: 0,
             new_playlist: None,
-            typing: false,
             help_open: false,
             mute_level: 1.0,
             auth_session: None,
@@ -508,7 +534,9 @@ impl Default for BzvibsApp {
             artwork: ArtworkCache::default(),
             lyric_scroll: LyricScroll::default(),
             lyric_line: None,
-        }
+        };
+        app.prefs_saved = app.current_prefs();
+        app
     }
 }
 
@@ -858,7 +886,15 @@ impl BzvibsApp {
         Task::batch(tasks)
     }
 
-    fn signed_out(&mut self) {
+    /// Use the stored sign-in, showing the account as signed in meanwhile.
+    fn reconnect(&mut self) -> Task<Message> {
+        self.auth = AuthState::SignedIn {
+            playlists: Vec::new(),
+        };
+        Task::perform(restore_sign_in(), Message::SignInRestored)
+    }
+
+    fn signed_out(&mut self) -> Task<Message> {
         self.auth = AuthState::SignedOut;
         self.authed = None;
         self.auth_session = None;
@@ -866,6 +902,31 @@ impl BzvibsApp {
         rt_config::session::clear_liked_ids();
         // The account's Home is not the anonymous one either.
         self.home = Feed::default();
+        self.enter_feed(self.section)
+    }
+
+    fn current_prefs(&self) -> UiPrefs {
+        UiPrefs {
+            theme: self.theme_index,
+            eq: EqPrefs {
+                enabled: self.eq.enabled,
+                gains_db: self.eq.gains_db,
+                preset_name: self.eq.preset_name.clone(),
+            },
+            ..self.prefs.clone()
+        }
+    }
+
+    /// Save the preferences if they changed since the last save.
+    fn save_prefs(&mut self) {
+        let prefs = self.current_prefs();
+        if prefs == self.prefs_saved {
+            return;
+        }
+        if let Err(e) = rt_config::ui_prefs::store(&prefs) {
+            self.ui_error = Some(format!("prefs save: {e}"));
+        }
+        self.prefs_saved = prefs;
     }
 
     fn set_volume(&mut self, volume: f32) {
@@ -1023,6 +1084,7 @@ impl BzvibsApp {
     /// any, restores the signed-in state.
     pub fn boot() -> (BzvibsApp, Task<Message>) {
         let mut app = BzvibsApp::new();
+        app.push_eq();
         app.liked_ids = rt_config::session::load_liked_ids();
         let mut tasks = Vec::new();
         if !app.restore_session() {
@@ -1035,8 +1097,14 @@ impl BzvibsApp {
         ));
         // The stage on show reads its feed. With a stored sign-in it waits
         // for the account, so Home is personalised from its first moment.
-        let stored_session =
-            rt_api::load_browser_cookie().is_some() || matches!(rt_api::load_token(), Ok(Some(_)));
+        let stored_session = rt_api::load_browser_cookie().is_some()
+            || match rt_api::load_token() {
+                Ok(token) => token.is_some(),
+                Err(e) => {
+                    app.ui_error = Some(format!("credential store: {e}"));
+                    false
+                }
+            };
         if matches!(app.section, Section::Home | Section::Explore) && !stored_session {
             tasks.push(app.enter_feed(app.section));
         }
@@ -1083,68 +1151,15 @@ impl BzvibsApp {
                 player.send(Cmd::SetVolume(0));
             }
         }
-        // Restore a previous session from the OS credential store. The
-        // browser-cookie credential is tried first (the primary path); its
-        // restore is async because the client fetches the session version.
-        let auth = if let Some(cookie) = rt_api::load_browser_cookie() {
-            app.auth = AuthState::SignedIn {
-                playlists: Vec::new(),
-            };
-            Task::perform(
-                async move {
-                    let client = rt_api::AuthedClient::from_browser_cookie(&cookie).await?;
-                    let client = Arc::new(client);
-                    let playlists = client.playlists().await.map_err(|e| e.to_string())?;
-                    Ok((client, playlists))
-                },
-                Message::BrowserSignInDone,
-            )
-        } else {
-            match rt_api::load_token() {
-                Ok(Some(token)) => match rt_api::AuthedClient::new(token) {
-                    Ok(client) => {
-                        let client = Arc::new(client);
-                        app.authed = Some(client.clone());
-                        app.auth = AuthState::SignedIn {
-                            playlists: Vec::new(),
-                        };
-                        Task::perform(
-                            async move {
-                                client
-                                    .playlists()
-                                    .await
-                                    .map(|b| (client, b))
-                                    .map_err(|e| e.to_string())
-                            },
-                            |r| match r {
-                                Ok((client, playlists)) => {
-                                    Message::AuthCompleted(Ok((client, playlists)))
-                                }
-                                Err(e) => Message::AuthCompleted(Err(e)),
-                            },
-                        )
-                    }
-                    Err(e) => {
-                        app.status.error = Some(format!("stored sign-in: {e}"));
-                        Task::none()
-                    }
-                },
-                Ok(None) => Task::none(),
-                Err(e) => {
-                    app.status.error = Some(format!("credential store: {e}"));
-                    Task::none()
-                }
-            }
-        };
-        tasks.push(auth);
+        if stored_session {
+            tasks.push(app.reconnect());
+        }
         (app, Task::batch(tasks))
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::NavSelected(s) => {
-                // Clicking navigation means the search field is not in use.
-                self.typing = false;
                 self.section = s;
                 return self.enter_feed(s);
             }
@@ -1159,8 +1174,6 @@ impl BzvibsApp {
                 }
             }
             Message::SearchQueryChanged(q) => {
-                // Typing in the field: bare-key shortcuts must not fire.
-                self.typing = true;
                 self.search_query = q;
             }
             Message::SearchSubmitted => {
@@ -1296,6 +1309,7 @@ impl BzvibsApp {
             Message::CloseRequested(id) => {
                 // The last checkpoint may be seconds old: write where the
                 // track really stands before the window goes.
+                self.save_prefs();
                 if self.probe_launch {
                     // The track an RT_PLAY launch started is no one's session.
                 } else if self.status.queue.is_empty() {
@@ -1654,8 +1668,22 @@ impl BzvibsApp {
             Message::AuthCompleted(Err(e)) => {
                 eprintln!("[auth] sign-in failed: {e}");
                 self.auth_loading = false;
-                self.signed_out();
                 self.ui_error = Some(format!("sign-in: {e}"));
+                return self.signed_out();
+            }
+            Message::AuthRetryPressed => {
+                self.ui_error = None;
+                return self.reconnect();
+            }
+            Message::SignInRestored(Ok((client, playlists))) => {
+                return self.signed_in(client, playlists);
+            }
+            Message::SignInRestored(Err(e)) => {
+                eprintln!("[auth] stored sign-in failed: {e}");
+                self.auth = AuthState::Unreachable;
+                self.ui_error = Some(format!("sign-in: {e}"));
+                // The stage waited for the account; show it without one.
+                return self.enter_feed(self.section);
             }
             Message::AuthDisconnectPressed => {
                 if let Err(e) = rt_api::clear_token() {
@@ -1663,7 +1691,7 @@ impl BzvibsApp {
                 }
                 // Drop whichever credential was in use.
                 rt_api::clear_browser_cookie();
-                self.signed_out();
+                return self.signed_out();
             }
             Message::MoodSearch(query) => {
                 // Sidebar starter mixes and Explore mood tiles are real
@@ -1712,28 +1740,27 @@ impl BzvibsApp {
                 // Refresh the sidebar from the account so the new list shows.
                 if let Some(client) = self.authed.clone() {
                     return Task::perform(
-                        async move {
-                            client
-                                .playlists()
-                                .await
-                                .map(|b| (client, b))
-                                .map_err(|e| e.to_string())
-                        },
-                        |r| match r {
-                            Ok((client, playlists)) => {
-                                Message::AuthCompleted(Ok((client, playlists)))
-                            }
-                            Err(e) => Message::AuthCompleted(Err(e)),
-                        },
+                        async move { client.playlists().await.map_err(|e| e.to_string()) },
+                        Message::PlaylistsRefreshed,
                     );
                 }
+            }
+            Message::PlaylistsRefreshed(Ok(playlists)) => {
+                if self.authed.is_some() {
+                    self.auth = AuthState::SignedIn { playlists };
+                }
+            }
+            Message::PlaylistsRefreshed(Err(e)) => {
+                self.ui_error = Some(format!(
+                    "playlist created, but the list did not refresh: {e}"
+                ));
             }
             Message::NewPlaylistCreated(Err(e)) => {
                 self.ui_error = Some(format!("create playlist: {e}"));
             }
             Message::KeyPressed(key, modifiers) => {
                 use shortcuts::Shortcut;
-                let Some(action) = shortcuts::resolve(&key, modifiers, self.typing) else {
+                let Some(action) = shortcuts::resolve(&key, modifiers) else {
                     return Task::none();
                 };
                 match action {
@@ -1764,13 +1791,20 @@ impl BzvibsApp {
                     }
                     Shortcut::Mute => self.toggle_mute(),
                     Shortcut::FocusSearch => {
-                        self.typing = true;
                         return iced::widget::operation::focus(SEARCH_INPUT_ID.to_string());
                     }
-                    Shortcut::Home => self.section = Section::Home,
-                    Shortcut::Explore => self.section = Section::Explore,
-                    Shortcut::Library => self.section = Section::Library,
-                    Shortcut::Equalizer => self.section = Section::Equalizer,
+                    Shortcut::Home => {
+                        return self.update(Message::NavSelected(Section::Home));
+                    }
+                    Shortcut::Explore => {
+                        return self.update(Message::NavSelected(Section::Explore));
+                    }
+                    Shortcut::Library => {
+                        return self.update(Message::NavSelected(Section::Library));
+                    }
+                    Shortcut::Equalizer => {
+                        return self.update(Message::NavSelected(Section::Equalizer));
+                    }
                     Shortcut::Like => {
                         // Same path as the heart in the player bar.
                         return self.update(Message::LikeToggled(None));
@@ -1808,6 +1842,10 @@ impl BzvibsApp {
             Message::Tick => {
                 let mut tasks: Vec<Task<Message>> = Vec::new();
                 self.tick_no = self.tick_no.wrapping_add(1);
+                // Once a second, so dragging a fader is not a write per step.
+                if self.tick_no.is_multiple_of(20) {
+                    self.save_prefs();
+                }
                 if let Some(player) = &self.player {
                     let st = player.status();
                     // A fresh engine error number is a new error: it
@@ -2049,21 +2087,15 @@ impl BzvibsApp {
             }
             Message::PrefsFontChanged(f) => {
                 self.prefs.font = f;
-                if let Err(e) = rt_config::ui_prefs::store(&self.prefs) {
-                    self.ui_error = Some(format!("prefs save: {e}"));
-                }
+                self.save_prefs();
             }
             Message::PrefsTextSizeChanged(s) => {
                 self.prefs.text_size = s;
-                if let Err(e) = rt_config::ui_prefs::store(&self.prefs) {
-                    self.ui_error = Some(format!("prefs save: {e}"));
-                }
+                self.save_prefs();
             }
             Message::PrefsAutoResumeChanged(on) => {
                 self.prefs.auto_resume = on;
-                if let Err(e) = rt_config::ui_prefs::store(&self.prefs) {
-                    self.ui_error = Some(format!("prefs save: {e}"));
-                }
+                self.save_prefs();
             }
             Message::EqGainChanged(i, v) => {
                 if i < 8 {

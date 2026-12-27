@@ -66,8 +66,8 @@ pub trait StreamResolver {
 /// Resolves itag 140 (audio-only m4a, decodable by symphonia) via yt-dlp.
 /// The binary is found through PATH (or the working directory on Windows).
 ///
-/// `cookie_path`, when set, is the signed-in session (see rt-api's
-/// resolver cookie file) offered as the **fallback**: the resolve runs
+/// `use_session` offers the signed-in session (see rt-api's resolver
+/// cookie file) as the **fallback**: the resolve runs
 /// anonymously first, because presenting a cookie switches yt-dlp onto
 /// the cookie-capable web-family clients, which for some accounts are
 /// currently SABR-walled — YouTube answers them with formats that carry
@@ -78,7 +78,7 @@ pub trait StreamResolver {
 /// with the cookie.
 #[derive(Debug, Clone, Default)]
 pub struct YtDlpResolver {
-    pub cookie_path: Option<std::path::PathBuf>,
+    pub use_session: bool,
 }
 
 impl YtDlpResolver {
@@ -164,6 +164,14 @@ fn into_resolved(output: &std::process::Output) -> Result<ResolvedStream, Resolv
     })
 }
 
+fn run_error(e: std::io::Error) -> ResolveError {
+    if e.kind() == std::io::ErrorKind::TimedOut {
+        ResolveError::YtDlp("timed out waiting for the process".to_string())
+    } else {
+        ResolveError::NotRunnable(e.to_string())
+    }
+}
+
 /// The wall text that a signed-in session exists to answer.
 fn is_bot_wall(stderr: &str) -> bool {
     stderr.to_ascii_lowercase().contains("sign in to confirm")
@@ -176,17 +184,18 @@ impl StreamResolver for YtDlpResolver {
         // defaults are not.
         let output = proc::run_with_stdin_line(&id.watch_url(), None)
             .await
-            .map_err(|e| ResolveError::NotRunnable(e.to_string()))?;
+            .map_err(run_error)?;
         if !output.status.success() {
             let stderr = user_facing_stderr(&String::from_utf8_lossy(&output.stderr));
             // The bot wall is the one failure the session can clear:
             // retry once, authenticated, before this track is given up.
-            if let Some(cookie) = self.cookie_path.as_deref()
+            if self.use_session
                 && is_bot_wall(&stderr)
+                && let Some(cookie) = rt_api::oauth::resolver_cookie_file()
             {
-                let authed = proc::run_with_stdin_line(&id.watch_url(), Some(cookie))
+                let authed = proc::run_with_stdin_line(&id.watch_url(), Some(cookie.path()))
                     .await
-                    .map_err(|e| ResolveError::NotRunnable(e.to_string()))?;
+                    .map_err(run_error)?;
                 if !authed.status.success() {
                     return Err(ResolveError::YtDlp(user_facing_stderr(
                         &String::from_utf8_lossy(&authed.stderr),
