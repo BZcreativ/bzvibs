@@ -504,12 +504,35 @@ fn split_cookie(cookie: &str) -> Vec<String> {
         .collect()
 }
 
+/// Write the slices, then delete the ones a longer cookie left behind:
+/// the load joins every slice it finds, so a leftover would corrupt it.
+fn replace_cookie_parts(
+    parts: &[String],
+    mut set: impl FnMut(usize, &str) -> Result<(), keyring::Error>,
+    mut delete: impl FnMut(usize) -> Result<(), keyring::Error>,
+) -> Result<(), keyring::Error> {
+    for (index, part) in parts.iter().enumerate() {
+        set(index, part)?;
+    }
+    for index in parts.len()..KEYRING_COOKIE_PART_MAX {
+        match delete(index) {
+            Ok(()) => {}
+            Err(keyring::Error::NoEntry) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Write the slices, and take any single-attribute cookie from an older
 /// build with them so it cannot resurrect.
 fn store_cookie_parts(parts: &[String]) -> Result<(), keyring::Error> {
-    for (index, part) in parts.iter().enumerate() {
-        keyring::Entry::new(KEYRING_SERVICE, &cookie_part_name(index))?.set_password(part)?;
-    }
+    let entry = |index| keyring::Entry::new(KEYRING_SERVICE, &cookie_part_name(index));
+    replace_cookie_parts(
+        parts,
+        |index, part| entry(index)?.set_password(part),
+        |index| entry(index)?.delete_credential(),
+    )?;
     if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_COOKIE) {
         let _ = entry.delete_credential();
     }
@@ -896,6 +919,29 @@ pub fn clear_token() -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shorter_cookie_leaves_no_slice_of_the_longer_one() {
+        let store = std::cell::RefCell::new(std::collections::BTreeMap::new());
+        let save = |cookie: &str| {
+            replace_cookie_parts(
+                &split_cookie(cookie),
+                |index, part| {
+                    store.borrow_mut().insert(index, part.to_string());
+                    Ok(())
+                },
+                |index| {
+                    let removed = store.borrow_mut().remove(&index);
+                    removed.map(|_| ()).ok_or(keyring::Error::NoEntry)
+                },
+            )
+            .unwrap();
+            store.borrow().values().cloned().collect::<String>()
+        };
+        let long = "a".repeat(KEYRING_COOKIE_PART * 2 + 1);
+        assert_eq!(save(&long), long);
+        assert_eq!(save("short"), "short");
+    }
 
     #[test]
     fn a_long_cookie_is_split_on_characters_and_joins_exactly() {
