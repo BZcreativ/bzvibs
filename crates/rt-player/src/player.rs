@@ -383,6 +383,25 @@ fn is_unavailable(error: &str) -> bool {
     .any(|needle| error.contains(needle))
 }
 
+/// The next track that can play. One already known to be gone is looked
+/// past: the one after it is what the queue will need.
+fn next_playable<'a>(queue: &'a TrackQueue, known_bad: &HashSet<String>) -> Option<&'a Track> {
+    queue.upcoming().find(|t| !known_bad.contains(&t.video_id))
+}
+
+/// Whether a track's decoded audio is worth its memory (some 80 MB): the
+/// standing track, the one before it, and the one prefetched.
+fn worth_keeping(video_id: &str, queue: &TrackQueue, known_bad: &HashSet<String>) -> bool {
+    [
+        queue.previous(),
+        queue.current(),
+        next_playable(queue, known_bad),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|t| t.video_id == video_id)
+}
+
 /// The engine's state, owned by its thread. Everything the deck touches
 /// lives here, so "stand on the current track" and "that one failed" are
 /// written once instead of once per entry point.
@@ -640,6 +659,10 @@ impl Engine {
             Internal::Loaded { video_id, samples } => {
                 self.pending.remove(&video_id);
                 self.cache.insert(video_id.clone(), samples.clone());
+                if let Some(q) = self.queue.as_ref() {
+                    self.cache
+                        .retain(|id, _| worth_keeping(id, q, &self.known_bad));
+                }
                 // install() clears the loading indicator; a stale result
                 // (this track was overtaken) leaves the standing track's
                 // progress alone.
@@ -825,14 +848,12 @@ impl Engine {
         }
     }
 
-    /// Keep the next track that can play one resolve ahead of the queue. A
-    /// track already known to be gone is looked past: the one after it is
-    /// what the queue will need.
+    /// Keep the next track that can play one resolve ahead of the queue.
     fn prefetch(&mut self) {
         let next = self
             .queue
             .as_ref()
-            .and_then(|q| q.upcoming().find(|t| !self.known_bad.contains(&t.video_id)))
+            .and_then(|q| next_playable(q, &self.known_bad))
             .cloned();
         let Some(next) = next else {
             return;
@@ -1190,6 +1211,18 @@ mod tests {
             duration: "3:33".into(),
             kind: rt_api::TrackKind::Song,
         }
+    }
+
+    #[test]
+    fn only_the_standing_track_and_its_neighbours_keep_their_audio() {
+        let ids = ["a", "b", "c", "dead", "e", "f"];
+        let queue = TrackQueue::new(ids.map(track).to_vec(), 2);
+        let known_bad = HashSet::from(["dead".to_string()]);
+        let kept: Vec<&str> = ids
+            .into_iter()
+            .filter(|id| worth_keeping(id, &queue, &known_bad))
+            .collect();
+        assert_eq!(kept, ["b", "c", "e"]);
     }
 
     #[test]
