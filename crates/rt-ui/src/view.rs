@@ -9,7 +9,7 @@
 
 use crate::list::ListKind;
 use crate::theme::{self, Palette};
-use crate::{AuthState, BzvibsApp, Message, RightTab, Section};
+use crate::{AuthState, BzvibsApp, Message, Related, RightTab, Section};
 
 use iced::widget::slider::{Handle, HandleShape, Rail};
 use iced::widget::text::Wrapping;
@@ -1365,40 +1365,50 @@ fn list_row(app: &BzvibsApp, i: usize) -> Element<'static, Message> {
             .is_some_and(|c| c.video_id == t.video_id);
     let liked = app.liked_shown(&t.video_id);
     let unavailable = app.unavailable.contains(&t.video_id);
-    let title = t.title.clone();
-    let artist = t.artist.clone();
     // Numbered by place in the queue, so a filtered list still counts 1, 2, 3.
     let number = app.list.queue_index(i).unwrap_or(i) + 1;
+    let heart = heart_button(p, liked, Message::LikeToggled(Some(i)));
+    let msg = Message::TrackClicked(i);
+    track_row(p, t, number, playing, unavailable, Some(heart.into()), msg)
+}
+
+fn track_row(
+    p: &'static Palette,
+    t: &rt_api::Track,
+    number: usize,
+    playing: bool,
+    unavailable: bool,
+    heart: Option<Element<'static, Message>>,
+    msg: Message,
+) -> Element<'static, Message> {
     let length = if unavailable {
         "unavailable".to_string()
     } else {
         t.duration.clone()
     };
-    let heart = heart_button(p, liked, Message::LikeToggled(Some(i)));
-
     // Two lines of room for the title and one for the artist, whatever their
     // length: the length and the heart keep their place at the row's end.
     let row_content = row![
         text(format!("{number}.")).size(11).color(p.text_dim),
         column![
             crate::feed_view::clipped(
-                title,
+                t.title.clone(),
                 12.0,
                 if unavailable { p.text_dim } else { p.text },
                 34.0,
             ),
-            crate::feed_view::clipped(artist, 10.0, p.text_dim, 16.0),
+            crate::feed_view::clipped(t.artist.clone(), 10.0, p.text_dim, 16.0),
         ]
         .width(Fill)
         .spacing(1),
         text(length).size(11).color(p.text_dim),
-        heart,
     ]
+    .push(heart)
     .spacing(10)
     .align_y(Alignment::Center);
 
     button(row_content)
-        .on_press_maybe((!unavailable).then_some(Message::TrackClicked(i)))
+        .on_press_maybe((!unavailable).then_some(msg))
         .width(Fill)
         .padding([8, 10])
         .style(move |_t, _s| button::Style {
@@ -1585,7 +1595,7 @@ fn right_panel(app: &BzvibsApp) -> Element<'static, Message> {
             body = body.push(crate::lyrics_view::lyrics_pane(app));
         }
         RightTab::Related => {
-            body = body.push(text("Nothing related yet").size(12).color(p.text_dim));
+            body = body.push(related_pane(app));
         }
     }
 
@@ -1594,6 +1604,38 @@ fn right_panel(app: &BzvibsApp) -> Element<'static, Message> {
         .padding(12)
         .width(Fill)
         .into()
+}
+
+fn related_pane(app: &BzvibsApp) -> Element<'static, Message> {
+    let p = theme::at(app.theme_index);
+    let note = |words: &'static str| text(words).size(12).color(p.text_dim);
+    match &app.related {
+        None => note("Play a song to see what goes with it").into(),
+        Some((_, Related::Loading)) => note("Loading…").into(),
+        Some((_, Related::Failed)) => column![
+            note("Couldn't load related songs"),
+            text_button(
+                p,
+                "Try again".into(),
+                ButtonKind::Secondary,
+                true,
+                Message::RelatedRetryPressed,
+            ),
+        ]
+        .spacing(8)
+        .into(),
+        Some((_, Related::Ready(tracks))) if tracks.is_empty() => {
+            note("Nothing related to this one").into()
+        }
+        Some((_, Related::Ready(tracks))) => {
+            let rows = tracks.iter().enumerate().map(|(i, t)| {
+                let unavailable = app.unavailable.contains(&t.video_id);
+                let msg = Message::RelatedClicked(i);
+                track_row(p, t, i + 1, false, unavailable, None, msg)
+            });
+            scrollable(column(rows).spacing(2)).height(Fill).into()
+        }
+    }
 }
 
 // ---------- bottom bar ----------

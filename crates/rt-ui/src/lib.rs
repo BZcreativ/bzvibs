@@ -289,6 +289,9 @@ pub enum Message {
     VolumeChanged(f32),
     SeekChanged(f32),
     SeekReleased,
+    RelatedLoaded(String, std::result::Result<Vec<Track>, String>),
+    RelatedClicked(usize),
+    RelatedRetryPressed,
     ThemeCycled,
     EqGainChanged(usize, f32),
     EqBuiltinSelected(usize),
@@ -304,6 +307,14 @@ pub enum Message {
     PrefsTextSizeChanged(rt_config::ui_prefs::TextSize),
     PrefsAutoResumeChanged(bool),
     Noop,
+}
+
+/// The songs that go with a track.
+#[derive(Debug)]
+pub enum Related {
+    Loading,
+    Ready(Vec<Track>),
+    Failed,
 }
 
 /// A message that shows itself for a few seconds and leaves.
@@ -422,6 +433,8 @@ pub struct BzvibsApp {
     pub api: Option<Arc<ApiClient>>,
     /// The right panel's list: search results, a playlist, or the likes.
     pub list: TrackList,
+    /// What goes with the current track, and which track that is.
+    pub related: Option<(String, Related)>,
     /// The generation of the list the playing queue was started from. While
     /// it matches the list's, an edit to the list is the same edit to the
     /// queue.
@@ -490,6 +503,7 @@ impl Default for BzvibsApp {
             repeat: Repeat::Off,
             volume: 1.0,
             seek_to: None,
+            related: None,
             theme_index: std::env::var("RT_THEME")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -1935,6 +1949,22 @@ impl BzvibsApp {
                         }
                     }
                 }
+                // What goes with the current track, once someone looks.
+                if self.tab == RightTab::Related
+                    && let Some(track) = &self.status.current
+                    && self.related.as_ref().map(|(id, _)| id) != Some(&track.video_id)
+                    && let Some(api) = self.api.clone()
+                {
+                    let id = track.video_id.clone();
+                    self.related = Some((id.clone(), Related::Loading));
+                    tasks.push(Task::perform(
+                        async move {
+                            let related = api.related(&id).await.map_err(|e| e.to_string());
+                            (id, related)
+                        },
+                        |(id, related)| Message::RelatedLoaded(id, related),
+                    ));
+                }
                 // Lyrics for whatever is playing, once per track: from the
                 // cache when it has them, otherwise from whichever source
                 // does (timed from the library, the words from YouTube).
@@ -2103,6 +2133,25 @@ impl BzvibsApp {
             Message::VolumeChanged(v) => self.set_volume(v),
             Message::SeekChanged(f) => self.seek_to = Some((f, Instant::now())),
             Message::SeekReleased => self.seek(),
+            Message::RelatedLoaded(video_id, result) => {
+                if let Some((id, related)) = &mut self.related
+                    && *id == video_id
+                {
+                    *related = result.map_or_else(
+                        |e| {
+                            eprintln!("[related] {e}");
+                            Related::Failed
+                        },
+                        Related::Ready,
+                    );
+                }
+            }
+            Message::RelatedClicked(i) => {
+                if let Some((_, Related::Ready(tracks))) = &self.related {
+                    self.start_queue(tracks.clone(), i, "Related songs".to_string());
+                }
+            }
+            Message::RelatedRetryPressed => self.related = None,
             Message::ThemeCycled => {
                 self.theme_index = (self.theme_index + 1) % theme::THEMES.len();
             }
