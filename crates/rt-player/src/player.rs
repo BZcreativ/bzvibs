@@ -24,6 +24,9 @@ pub const RESUME_TAIL_SECS: f64 = 5.0;
 /// must not skip the whole queue.
 const MAX_CONSECUTIVE_SKIPS: usize = 5;
 
+/// How often to look for an output device while there is none.
+const DEVICE_RETRY: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransportState {
     Stopped,
@@ -228,16 +231,24 @@ pub struct RestoredQueue {
     pub position_secs: f64,
 }
 
+/// The visualizer's end of the output, replaced when the device is. The
+/// mutex is never touched by the audio callback.
+struct Tap {
+    samples: Option<rtrb::Consumer<f32>>,
+    rate: u32,
+}
+
 struct BootInfo {
     eq: Option<rt_audio::EqHandle>,
-    tap: Option<rtrb::Consumer<f32>>,
-    rate: u32,
+    tap: Arc<Mutex<Tap>>,
 }
 
 enum Internal {
     Loaded {
         video_id: String,
         samples: Arc<Vec<f32>>,
+        /// The format the samples were brought to.
+        layout: Layout,
     },
     LoadFailed {
         video_id: String,
@@ -245,12 +256,12 @@ enum Internal {
     },
 }
 
-/// One load request: (video id, sample rate, channel count, answer
-/// channel, live progress handle).
-type Job = (String, u32, u16, Sender<Internal>, Arc<LiveLoad>);
+/// One load request: (video id, device format, answer channel, live
+/// progress handle).
+type Job = (String, Layout, Sender<Internal>, Arc<LiveLoad>);
 
 /// The output device's format.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Layout {
     rate: u32,
     channels: u16,
@@ -263,10 +274,7 @@ pub struct PlayerHandle {
     /// Clone of the engine's EQ handle, handed back during spawn; None only
     /// when the output device failed to open before the handshake.
     eq: Option<rt_audio::EqHandle>,
-    /// The visualizer tap consumer (callback-side producer). Mutex is
-    /// UI-side only; the audio callback never touches it.
-    tap: Option<Arc<std::sync::Mutex<rtrb::Consumer<f32>>>>,
-    device_rate: u32,
+    tap: Arc<Mutex<Tap>>,
 }
 
 impl PlayerHandle {
@@ -282,19 +290,17 @@ impl PlayerHandle {
         let boot = boot_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|e| format!("engine boot handshake: {e}"))?;
-        let rate = boot.rate;
         Ok(PlayerHandle {
             tx,
             status,
             eq: boot.eq,
-            tap: boot.tap.map(|t| Arc::new(std::sync::Mutex::new(t))),
-            device_rate: rate,
+            tap: boot.tap,
         })
     }
 
     /// The output device sample rate (the tap's rate).
     pub fn device_rate(&self) -> u32 {
-        self.device_rate
+        self.tap.lock().map_or(44_100, |tap| tap.rate)
     }
 
     /// Live EQ control: store new gains from any thread; the audio callback
@@ -306,8 +312,10 @@ impl PlayerHandle {
     /// Drain up to `buf.len()` samples from the tap, returning the count.
     /// Call from the UI tick; safe at any rate.
     pub fn drain_tap(&self, buf: &mut [f32]) -> usize {
-        let Some(tap) = &self.tap else { return 0 };
-        let Ok(mut consumer) = tap.lock() else {
+        let Ok(mut tap) = self.tap.lock() else {
+            return 0;
+        };
+        let Some(consumer) = tap.samples.as_mut() else {
             return 0;
         };
         let mut n = 0;
@@ -432,6 +440,9 @@ fn worth_keeping(video_id: &str, queue: &TrackQueue, known_bad: &HashSet<String>
 struct Engine {
     player: Player,
     layout: Layout,
+    tap: Arc<Mutex<Tap>>,
+    /// When to try again to open an output device, while there is none.
+    reopen_at: Option<Instant>,
     queue: Option<TrackQueue>,
     feeder: Option<Feeder>,
     status: Arc<Mutex<Status>>,
@@ -504,8 +515,7 @@ impl Engine {
         self.pending.insert(track.video_id.clone(), live.clone());
         let _ = self.jobs.send((
             track.video_id.clone(),
-            self.layout.rate,
-            self.layout.channels,
+            self.layout,
             self.loaded.clone(),
             live,
         ));
@@ -690,7 +700,12 @@ impl Engine {
 
     fn message(&mut self, msg: Internal) {
         match msg {
-            Internal::Loaded { video_id, samples } => {
+            // Brought to the format of a device since replaced; the track was
+            // asked for again if it is still wanted.
+            Internal::Loaded { layout, .. } if layout != self.layout => {}
+            Internal::Loaded {
+                video_id, samples, ..
+            } => {
                 self.pending.remove(&video_id);
                 self.cache.insert(video_id.clone(), samples.clone());
                 if let Some(q) = self.queue.as_ref() {
@@ -828,6 +843,9 @@ impl Engine {
     /// Feeder tick: top up the ring, mirror position, detect the end of a
     /// track, and keep the next one prefetched.
     fn tick(&mut self) {
+        if self.player.device_lost() {
+            self.replace_device();
+        }
         self.publish_load_progress();
         let Some(f) = self.feeder.as_mut() else {
             return;
@@ -861,16 +879,71 @@ impl Engine {
         }
     }
 
+    /// The output device is gone or no longer the default: move playback to
+    /// the one that is, where it stood. With none to be had, say so and keep
+    /// looking.
+    fn replace_device(&mut self) {
+        if self.reopen_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        let first_try = self.reopen_at.is_none();
+        let mut player = match self.player.reopen() {
+            Ok(player) => player,
+            Err(e) => {
+                self.reopen_at = Some(Instant::now() + DEVICE_RETRY);
+                if first_try && let Ok(mut s) = self.status.lock() {
+                    s.error = Some(format!("output device: {e}"));
+                    s.error_seq = s.error_seq.wrapping_add(1);
+                }
+                return;
+            }
+        };
+        if !first_try && let Ok(mut s) = self.status.lock() {
+            s.error = None;
+        }
+        self.reopen_at = None;
+        let device = player.spec();
+        let layout = Layout {
+            rate: device.rate,
+            channels: device.channels,
+        };
+        if let Ok(mut tap) = self.tap.lock() {
+            *tap = Tap {
+                samples: player.take_tap(),
+                rate: layout.rate,
+            };
+        }
+        let standing = self
+            .feeder
+            .take()
+            .map(|f| (f.position_secs(&self.player), f.samples));
+        self.player = player;
+        let same_layout = layout == self.layout;
+        self.layout = layout;
+        if !same_layout {
+            // Everything decoded or on its way is in the old format.
+            self.cache.clear();
+            self.cancel_loads_except("");
+        }
+        match standing {
+            Some((at, samples)) if same_layout => self.install(samples, at),
+            Some((at, _)) => self.play_current(at),
+            None if !same_layout && self.loading() => self.play_current(self.resume),
+            None => {}
+        }
+    }
+
+    fn loading(&self) -> bool {
+        self.status
+            .lock()
+            .is_ok_and(|s| matches!(s.transport, TransportState::Loading(_)))
+    }
+
     /// Mirror the standing track's load telemetry into the status. Only the
     /// track now standing counts: a prefetch still running after the user
     /// clicked something else keeps loading unseen.
     fn publish_load_progress(&mut self) {
-        let loading = self
-            .status
-            .lock()
-            .map(|s| matches!(s.transport, TransportState::Loading(_)))
-            .unwrap_or(false);
-        if !loading {
+        if !self.loading() {
             return;
         }
         let progress = self
@@ -923,8 +996,10 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
             }
             let _ = boot.send(BootInfo {
                 eq: None,
-                tap: None,
-                rate: 44_100,
+                tap: Arc::new(Mutex::new(Tap {
+                    samples: None,
+                    rate: 44_100,
+                })),
             });
             return;
         }
@@ -934,10 +1009,13 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
     // Stay paused until the first track installs: an unpaused empty ring
     // starves callbacks at boot (measured as spurious underruns).
     player.pause();
+    let tap = Arc::new(Mutex::new(Tap {
+        samples: player.take_tap(),
+        rate: device.rate,
+    }));
     let _ = boot.send(BootInfo {
         eq: Some(player.eq_handle()),
-        tap: player.take_tap(),
-        rate: device.rate,
+        tap: tap.clone(),
     });
 
     let (itx, irx) = std::sync::mpsc::channel::<Internal>();
@@ -960,12 +1038,12 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
                 }
             };
             rt_api::oauth::remove_resolver_cookie_file();
-            while let Ok((video_id, rate, channels, itx, live)) = job_rx.recv() {
+            while let Ok((video_id, layout, itx, live)) = job_rx.recv() {
                 let msg = match VideoId::parse(&video_id) {
                     Ok(id) => {
                         let resolver = YtDlpResolver { use_session: true };
                         let cache_dir = rt_config::resolve_cache::resolve_dir();
-                        let load = load_track(&resolver, &id, rate, channels, &live, &cache_dir);
+                        let load = load_track(&resolver, &id, layout, &live, &cache_dir);
                         let Some(loaded) = rt.block_on(live.unless_cancelled(load)) else {
                             continue;
                         };
@@ -973,6 +1051,7 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
                             Ok(samples) => Internal::Loaded {
                                 video_id: id.as_str().to_string(),
                                 samples: Arc::new(samples),
+                                layout,
                             },
                             Err(e) => Internal::LoadFailed {
                                 video_id: id.as_str().to_string(),
@@ -996,6 +1075,8 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
             rate: device.rate,
             channels: device.channels,
         },
+        tap,
+        reopen_at: None,
         queue: None,
         feeder: None,
         status,
@@ -1040,8 +1121,7 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
 async fn load_track<R: StreamResolver>(
     resolver: &R,
     id: &VideoId,
-    device_rate: u32,
-    device_channels: u16,
+    device: Layout,
     live: &LiveLoad,
     cache_dir: &std::path::Path,
 ) -> Result<Vec<f32>, String> {
@@ -1062,7 +1142,7 @@ async fn load_track<R: StreamResolver>(
         live.set_stage(LoadStage::Fetching);
         let mut err =
             match fetch_full(&resolved, |done, total| live.set_progress(done, total)).await {
-                Ok(bytes) => return decode_to_device(bytes, device_rate, device_channels, live),
+                Ok(bytes) => return decode_to_device(bytes, device, live),
                 Err(e) => e,
             };
         // One same-URL retry for a dropped connection. Anything pointing at
@@ -1071,7 +1151,7 @@ async fn load_track<R: StreamResolver>(
         if matches!(err, FetchError::Http(_)) {
             tokio::time::sleep(Duration::from_millis(500)).await;
             err = match fetch_full(&resolved, |done, total| live.set_progress(done, total)).await {
-                Ok(bytes) => return decode_to_device(bytes, device_rate, device_channels, live),
+                Ok(bytes) => return decode_to_device(bytes, device, live),
                 Err(e) => e,
             };
         }
@@ -1084,14 +1164,9 @@ async fn load_track<R: StreamResolver>(
 /// Decode a fetched track and bring it to the device's layout, with the
 /// decode stage on the live handle so the indicator does not sit on a
 /// finished fetch.
-fn decode_to_device(
-    bytes: Vec<u8>,
-    device_rate: u32,
-    device_channels: u16,
-    live: &LiveLoad,
-) -> Result<Vec<f32>, String> {
+fn decode_to_device(bytes: Vec<u8>, device: Layout, live: &LiveLoad) -> Result<Vec<f32>, String> {
     live.set_stage(LoadStage::Decoding);
-    decoded_to_device(bytes, device_rate, device_channels)
+    decoded_to_device(bytes, device.rate, device.channels)
 }
 
 /// The resolved stream for a load: a cache entry within its TTL answers

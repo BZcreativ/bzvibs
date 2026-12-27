@@ -68,6 +68,12 @@ pub struct Eq8 {
 impl Eq8 {
     pub fn new(rate: u32, channels: usize) -> Self {
         let params = Arc::new(ArcSwap::from_pointee(EqParams::default()));
+        Eq8::following(&EqHandle(params), rate, channels)
+    }
+
+    /// An equalizer that takes its gains from an existing handle.
+    pub fn following(handle: &EqHandle, rate: u32, channels: usize) -> Self {
+        let params = handle.0.clone();
         let cascades = (0..channels.max(1))
             .map(|_| {
                 BAND_FREQS_HZ
@@ -149,6 +155,15 @@ mod tests {
             (d - 6.0).abs() < 0.1,
             "1 kHz peaking +6 dB measured {d:.2} dB"
         );
+    }
+
+    #[test]
+    fn an_equalizer_rebuilt_on_a_handle_keeps_its_gains() {
+        let old = Eq8::new(44_100, 2);
+        old.handle().set_gains_db([6.0; 8]);
+        let mut rebuilt = Eq8::following(&old.handle(), 48_000, 1);
+        rebuilt.process(&mut [0.0; 4]);
+        assert_eq!(rebuilt.applied, [6.0; 8]);
     }
 
     #[test]

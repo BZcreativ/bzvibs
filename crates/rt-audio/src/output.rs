@@ -6,7 +6,7 @@
 
 use crate::dsp::Eq8;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, StreamConfig};
+use cpal::{ErrorKind, SampleFormat, Stream, StreamConfig};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -43,6 +43,9 @@ struct Shared {
     /// default: a derived Default would be 0 and silently mute playback.
     volume_milli: AtomicU32,
     underruns: AtomicU64,
+    /// The device went away, or another became the default: this stream is
+    /// done and has to be opened again.
+    lost: AtomicBool,
 }
 
 impl Default for Shared {
@@ -53,6 +56,7 @@ impl Default for Shared {
             flush_done: AtomicU64::new(0),
             volume_milli: AtomicU32::new(1000),
             underruns: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
         }
     }
 }
@@ -118,6 +122,15 @@ fn fill(
     eq.process(data);
 }
 
+/// Errors after which a stream needs opening again; cpal reports glitches
+/// and refused thread priorities through the same callback.
+fn ends_the_stream(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated
+    )
+}
+
 pub struct Player {
     spec: DeviceSpec,
     tap: Option<rtrb::Consumer<f32>>,
@@ -130,6 +143,21 @@ pub struct Player {
 
 impl Player {
     pub fn open() -> Result<Self, OutputError> {
+        Self::open_with(Eq8::new)
+    }
+
+    /// Open whatever is the default device now, in place of this one. The
+    /// equalizer handle and the volume carry over; the stream starts paused.
+    pub fn reopen(&self) -> Result<Self, OutputError> {
+        let player =
+            Self::open_with(|rate, channels| Eq8::following(&self.eq_handle, rate, channels))?;
+        player.set_volume_milli(self.volume_milli());
+        player.pause();
+        player.start()?;
+        Ok(player)
+    }
+
+    fn open_with(eq: impl FnOnce(u32, usize) -> Eq8) -> Result<Self, OutputError> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or(OutputError::NoDevice)?;
@@ -155,7 +183,8 @@ impl Player {
 
         let shared = Arc::new(Shared::default());
         let shared_cb = shared.clone();
-        let mut eq = Eq8::new(rate, channels as usize);
+        let shared_err = shared.clone();
+        let mut eq = eq(rate, channels as usize);
         let eq_handle = eq.handle();
         let mut tap = tap_producer;
         let tap_channels = channels as usize;
@@ -199,7 +228,12 @@ impl Player {
                     }
                 }
             },
-            |err| eprintln!("audio stream error: {err}"),
+            move |err| {
+                eprintln!("audio stream error: {err}");
+                if ends_the_stream(err.kind()) {
+                    shared_err.lost.store(true, Ordering::Relaxed);
+                }
+            },
             None,
         )?;
         Ok(Player {
@@ -236,6 +270,12 @@ impl Player {
     /// The ring is not safe to write until this clears.
     pub fn flush_pending(&self) -> bool {
         self.shared.flush_pending()
+    }
+
+    /// True once the device is gone or no longer the default one; see
+    /// [`Player::reopen`].
+    pub fn device_lost(&self) -> bool {
+        self.shared.lost.load(Ordering::Relaxed)
     }
 
     pub fn spec(&self) -> DeviceSpec {
@@ -339,6 +379,14 @@ mod tests {
             1000,
             "default volume must be 1000/1000"
         );
+    }
+
+    #[test]
+    fn only_a_lost_device_ends_the_stream() {
+        assert!(ends_the_stream(ErrorKind::DeviceNotAvailable));
+        assert!(ends_the_stream(ErrorKind::StreamInvalidated));
+        assert!(!ends_the_stream(ErrorKind::Xrun));
+        assert!(!ends_the_stream(ErrorKind::RealtimeDenied));
     }
 
     #[test]
