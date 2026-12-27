@@ -292,6 +292,8 @@ pub enum Message {
     RelatedLoaded(String, std::result::Result<Vec<Track>, String>),
     RelatedClicked(usize),
     RelatedRetryPressed,
+    StylesLoaded(std::result::Result<Page, String>),
+    StyleSelected(Style),
     ThemeCycled,
     EqGainChanged(usize, f32),
     EqBuiltinSelected(usize),
@@ -307,6 +309,42 @@ pub enum Message {
     PrefsTextSizeChanged(rt_config::ui_prefs::TextSize),
     PrefsAutoResumeChanged(bool),
     Noop,
+}
+
+/// A kind of music YouTube Music has a page for: "Jazz", "Workout".
+#[derive(Debug, Clone, PartialEq)]
+pub struct Style(Target);
+
+impl std::fmt::Display for Style {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.title)
+    }
+}
+
+/// Where YouTube Music lists its styles.
+const STYLES_PAGE: &str = "FEmusic_moods_and_genres";
+
+/// The styles on that page: it lists moods first and genres last, and the
+/// genres are what most people look for.
+fn styles_in(page: Page) -> Vec<Style> {
+    let shelves = page.shelves.into_iter().rev();
+    shelves
+        .flat_map(|shelf| shelf.items)
+        .filter_map(|card| match card.action {
+            Action::Browse(target) => Some(Style(target)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The style a search names, in full or by one of its parts: "hip-hop" is
+/// "Rap & hip-hop".
+fn style_named<'a>(styles: &'a [Style], query: &str) -> Option<&'a Style> {
+    let query = query.trim().to_lowercase();
+    styles.iter().find(|style| {
+        let title = style.0.title.to_lowercase();
+        title == query || title.split(" & ").any(|part| part == query)
+    })
 }
 
 /// The songs that go with a track.
@@ -433,6 +471,8 @@ pub struct BzvibsApp {
     pub api: Option<Arc<ApiClient>>,
     /// The right panel's list: search results, a playlist, or the likes.
     pub list: TrackList,
+    /// The styles to pick from; empty until they are read.
+    pub styles: Vec<Style>,
     /// What goes with the current track, and which track that is.
     pub related: Option<(String, Related)>,
     /// The generation of the list the playing queue was started from. While
@@ -504,6 +544,7 @@ impl Default for BzvibsApp {
             volume: 1.0,
             seek_to: None,
             related: None,
+            styles: Vec::new(),
             theme_index: std::env::var("RT_THEME")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -618,23 +659,25 @@ impl BzvibsApp {
         }
     }
 
-    /// Fetch a page of the signed-in list.
+    /// Fetch a page of a playlist, which needs no account, or of the likes.
     fn fetch_page(&mut self, request: PageRequest) -> Task<Message> {
-        let Some(client) = self.authed.clone() else {
-            self.list.abandon();
-            return Task::none();
-        };
-        Task::perform(
-            async move {
-                let token = request.token.as_deref();
-                let page = match &request.kind {
-                    ListKind::Playlist { id, .. } => client.playlist_page(id, token).await,
-                    _ => client.liked_page(token).await,
-                };
-                (request.generation, page)
-            },
-            |(generation, page)| Message::ListPageLoaded(generation, page),
-        )
+        let generation = request.generation;
+        let loaded = move |page| Message::ListPageLoaded(generation, page);
+        let token = request.token;
+        match (request.kind, self.reader(), self.authed.clone()) {
+            (ListKind::Playlist { id, .. }, Some(reader), _) => Task::perform(
+                async move { reader.list(&id, token.as_deref()).await },
+                loaded,
+            ),
+            (ListKind::Liked, _, Some(client)) => Task::perform(
+                async move { client.liked_page(token.as_deref()).await },
+                loaded,
+            ),
+            _ => {
+                self.list.abandon();
+                Task::none()
+            }
+        }
     }
 
     fn open_list(&mut self, kind: ListKind) -> Task<Message> {
@@ -768,6 +811,12 @@ impl BzvibsApp {
                 self.read_feed(section, target.clone(), generation, None)
             }
         }
+    }
+
+    /// Open a style's page on the Explore stage.
+    fn open_style(&mut self, style: &Style) -> Task<Message> {
+        self.section = Section::Explore;
+        self.follow(&style.0)
     }
 
     /// Start a queue and show it in the list panel.
@@ -1217,10 +1266,16 @@ impl BzvibsApp {
                 let request = self.list.begin(ListKind::Search {
                     query: query.clone(),
                 });
-                return Task::perform(
+                // A song search for "jazz" finds hours-long mixes with the
+                // word in their title; the style's own page has the music.
+                let page = style_named(&self.styles, &query)
+                    .cloned()
+                    .map_or_else(Task::none, |style| self.open_style(&style));
+                let songs = Task::perform(
                     async move { api.search_songs(&query).await.map_err(|e| e.to_string()) },
                     move |result| Message::SearchDone(request.generation, result),
                 );
+                return Task::batch([page, songs]);
             }
             Message::SearchDone(generation, Ok(tracks)) => {
                 // Results land in the queue panel; the section stays where
@@ -1232,7 +1287,7 @@ impl BzvibsApp {
                 }
             }
             Message::SearchDone(generation, Err(e)) => {
-                if generation == self.list.generation {
+                if self.list.page_failed(generation) {
                     self.ui_error = Some(format!("search: {e}"));
                 }
             }
@@ -1949,6 +2004,18 @@ impl BzvibsApp {
                         }
                     }
                 }
+                // The styles, at launch and every half minute until they
+                // are here.
+                if self.styles.is_empty()
+                    && self.tick_no % 600 == 1
+                    && let Some(api) = self.api.clone()
+                {
+                    let page = Target::new("Styles", STYLES_PAGE);
+                    tasks.push(Task::perform(
+                        async move { api.feed(&page, None).await },
+                        Message::StylesLoaded,
+                    ));
+                }
                 // What goes with the current track, once someone looks.
                 if self.tab == RightTab::Related
                     && let Some(track) = &self.status.current
@@ -2152,6 +2219,9 @@ impl BzvibsApp {
                 }
             }
             Message::RelatedRetryPressed => self.related = None,
+            Message::StylesLoaded(Ok(page)) => self.styles = styles_in(page),
+            Message::StylesLoaded(Err(e)) => eprintln!("[styles] {e}"),
+            Message::StyleSelected(style) => return self.open_style(&style),
             Message::ThemeCycled => {
                 self.theme_index = (self.theme_index + 1) % theme::THEMES.len();
             }
@@ -2324,4 +2394,19 @@ pub fn run() -> Result {
         .scale_factor(|state: &BzvibsApp| state.prefs.text_size.scale())
         .subscription(BzvibsApp::subscription)
         .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_style_is_found_by_its_name_or_a_part_of_it() {
+        let styles = ["Jazz", "Rap & hip-hop", "UK rap"].map(|t| Style(Target::new(t, "id")));
+        let named = |query| style_named(&styles, query).map(Style::to_string);
+        assert_eq!(named(" jazz "), Some("Jazz".to_string()));
+        assert_eq!(named("Hip-Hop"), Some("Rap & hip-hop".to_string()));
+        assert_eq!(named("jazz music"), None);
+        assert_eq!(named(""), None);
+    }
 }
