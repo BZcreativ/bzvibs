@@ -89,7 +89,25 @@ impl std::fmt::Display for TextSize {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+/// The equalizer as it was left.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EqPrefs {
+    pub enabled: bool,
+    pub gains_db: [f32; 8],
+    pub preset_name: String,
+}
+
+impl Default for EqPrefs {
+    fn default() -> Self {
+        EqPrefs {
+            enabled: true,
+            gains_db: [0.0; 8],
+            preset_name: "Flat".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UiPrefs {
     pub font: FontChoice,
     pub text_size: TextSize,
@@ -97,6 +115,11 @@ pub struct UiPrefs {
     /// player bar comes back loaded and paused, ready for one click.
     #[serde(default)]
     pub auto_resume: bool,
+    /// Index into the UI's list of themes.
+    #[serde(default)]
+    pub theme: usize,
+    #[serde(default)]
+    pub eq: EqPrefs,
 }
 
 impl Default for UiPrefs {
@@ -105,6 +128,8 @@ impl Default for UiPrefs {
             font: FontChoice::Inter,
             text_size: TextSize::Medium,
             auto_resume: false,
+            theme: 0,
+            eq: EqPrefs::default(),
         }
     }
 }
@@ -199,6 +224,12 @@ mod tests {
                 font: FontChoice::System,
                 text_size: TextSize::ExtraLarge,
                 auto_resume: true,
+                theme: 2,
+                eq: EqPrefs {
+                    enabled: false,
+                    gains_db: [1.5; 8],
+                    preset_name: "Mine".into(),
+                },
             };
             store_to(&file, &p).unwrap();
             assert_eq!(load_from(&file), p);
@@ -215,6 +246,8 @@ mod tests {
             let loaded = load_from(&file);
             assert_eq!(loaded.font, FontChoice::Inter);
             assert!(!loaded.auto_resume);
+            assert_eq!(loaded.theme, 0);
+            assert_eq!(loaded.eq, EqPrefs::default());
         });
     }
 
