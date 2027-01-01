@@ -6,8 +6,8 @@ equalizer, an FFT visualizer, synced lyrics, and three hand-tuned themes —
 no browser, no Electron.
 
 The GUI is [iced](https://iced.rs) (Elm/MVU), audio is decoded by
-`symphonia`, streams are resolved by a `yt-dlp` subprocess (audio-only,
-AAC m4a / itag 140), and the 8-band EQ is a biquad chain measured against
+`symphonia`, streams are resolved by a `yt-dlp` subprocess (AAC m4a /
+itag 140; H.264 for video), and the 8-band EQ is a biquad chain measured against
 sine tests (+6.00 dB measured for a +6 dB 1 kHz peaking filter).
 
 ## Features
@@ -53,6 +53,12 @@ sine tests (+6.00 dB measured for a +6 dB 1 kHz peaking filter).
   `+0.5s` move the timing for a track whose words come a little early or
   late. Without timing, the words are plain text.
 - **Themes** — ember, nebula, and volt, cycled from the top bar.
+- **Right-click menu** — on any song: start a mix, play next, add to or
+  remove from the queue, like, save to a playlist, go to the album or the
+  artist, copy the link.
+- **Video mode** — `Video` on Home plays the music video of the song, at up
+  to 480p, in time with its sound. Double-click for full screen, `Esc` to
+  leave. Windows decodes the picture; nothing extra is installed.
 - **Keyboard-first** — full shortcut set, `?` shows the in-app help.
 
 ## Keyboard shortcuts
@@ -110,7 +116,8 @@ host suffix — a look-alike domain is refused.
 ## Known limits
 
 - Windows x64 only for now (credential-manager session, DPI bootstrap).
-- Video mode is not included; audio-only (AAC m4a, itag 140).
+- Video mode needs Windows, and a video YouTube offers as H.264. A song's
+  video has its own recording, so its length can differ from the song's.
 - The first track after launch pays the full resolve cost (several network
   round-trips); queue-advanced tracks are prefetched.
 - `Songs` goes by YouTube's own classification: music uploaded as a plain

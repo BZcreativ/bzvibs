@@ -71,7 +71,7 @@ fn download_permille(done: u64, total: u64) -> u16 {
 /// One in-flight load, shared by the engine and the loader thread: progress
 /// goes one way, cancellation the other. Relaxed orderings suffice — no
 /// other data depends on them.
-struct LiveLoad {
+pub(crate) struct LiveLoad {
     stage: AtomicU8,
     permille: AtomicU16,
     /// Set by the engine once nobody waits for this load any more.
@@ -79,7 +79,7 @@ struct LiveLoad {
 }
 
 impl LiveLoad {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(LiveLoad {
             stage: AtomicU8::new(LoadStage::Resolving as u8),
             permille: AtomicU16::new(PERMILLE_NONE),
@@ -87,19 +87,23 @@ impl LiveLoad {
         })
     }
 
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
     async fn until_cancelled(&self) {
-        while !self.cancelled.load(Ordering::Relaxed) {
+        while !self.is_cancelled() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
     /// Run `work` unless this load is cancelled first: `None`, with the
     /// work dropped where it stood.
-    async fn unless_cancelled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+    pub(crate) async fn unless_cancelled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
         tokio::select! {
             biased;
             () = self.until_cancelled() => None,
@@ -107,16 +111,16 @@ impl LiveLoad {
         }
     }
 
-    fn set_stage(&self, stage: LoadStage) {
+    pub(crate) fn set_stage(&self, stage: LoadStage) {
         self.stage.store(stage as u8, Ordering::Relaxed);
     }
 
-    fn set_progress(&self, done: u64, total: u64) {
+    pub(crate) fn set_progress(&self, done: u64, total: u64) {
         self.permille
             .store(download_permille(done, total), Ordering::Relaxed);
     }
 
-    fn read(&self) -> LoadProgress {
+    pub(crate) fn read(&self) -> LoadProgress {
         let stage = match self.stage.load(Ordering::Relaxed) {
             0 => LoadStage::Resolving,
             1 => LoadStage::Fetching,
@@ -146,6 +150,9 @@ pub enum Notice {
         title: String,
         reason: String,
     },
+    /// The recording asked for by [`Cmd::Swap`] would not load; the track
+    /// that was playing still is.
+    SwapFailed { video_id: String, reason: String },
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +210,16 @@ pub enum Cmd {
     /// Replace the queue's tracks with an edited copy of the same list — a
     /// page appended, a like toggled — while the current track keeps playing.
     SyncQueue(Vec<Track>),
+    /// Put a track right after the current one (`next`), or last.
+    Insert {
+        track: Track,
+        next: bool,
+    },
+    /// Take a track out of the queue, by video id.
+    Remove(String),
+    /// Carry on with another recording of the current track: a song's music
+    /// video, or the song again. What plays now plays on until it is in.
+    Swap(Track),
     /// Bring back a queue from a saved session, standing on its track.
     RestoreQueue(RestoredQueue),
     Pause,
@@ -335,6 +352,17 @@ impl PlayerHandle {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
+    /// Where playback stands in this video, once it is the one playing.
+    pub(crate) fn position_in(&self, video_id: &str) -> Option<f64> {
+        let status = self.status.lock().ok()?;
+        let ready = matches!(
+            status.transport,
+            TransportState::Playing | TransportState::Paused
+        );
+        let current = status.current.as_ref()?;
+        (ready && current.video_id == video_id).then_some(status.position_secs)
+    }
+
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(cmd);
     }
@@ -464,6 +492,8 @@ struct Engine {
     resume: f64,
     /// Load failures in a row on the current queue.
     failures: usize,
+    /// The recording to put in the current track's place once it is loaded.
+    swap: Option<Track>,
     /// Sequence number of the next notice.
     notice_seq: u64,
 }
@@ -574,6 +604,7 @@ impl Engine {
         let Some(track) = self.current() else {
             return;
         };
+        self.swap = None;
         self.feeder = None;
         self.player.pause();
         self.player.request_flush();
@@ -658,6 +689,30 @@ impl Engine {
         }
     }
 
+    /// Play another recording of the current track from where this one is.
+    fn swap_to(&mut self, track: Track) {
+        self.swap = None;
+        if concerns_current(&track.video_id, self.current().as_ref()) {
+            return;
+        }
+        let at = self.feeder.as_ref().map(|f| f.position_secs(&self.player));
+        if at.is_none() || self.cache.contains_key(&track.video_id) {
+            // Nothing is playing to carry on with, or nothing to wait for.
+            if let Some(q) = self.queue.as_mut() {
+                q.replace_current(track);
+            }
+            self.play_current(at.unwrap_or(self.resume));
+        } else {
+            self.cancel_loads_except(&track.video_id);
+            self.load(&track);
+            self.swap = Some(track);
+        }
+    }
+
+    fn is_swap(&self, video_id: &str) -> bool {
+        concerns_current(video_id, self.swap.as_ref())
+    }
+
     fn stop(&mut self, reason: Option<&str>) {
         self.feeder = None;
         self.player.pause();
@@ -708,6 +763,12 @@ impl Engine {
             } => {
                 self.pending.remove(&video_id);
                 self.cache.insert(video_id.clone(), samples.clone());
+                if self.is_swap(&video_id)
+                    && let Some(track) = self.swap.take()
+                {
+                    self.swap_to(track);
+                    return;
+                }
                 if let Some(q) = self.queue.as_ref() {
                     self.cache
                         .retain(|id, _| worth_keeping(id, q, &self.known_bad));
@@ -724,6 +785,14 @@ impl Engine {
             Internal::LoadFailed { video_id, error } => {
                 self.pending.remove(&video_id);
                 eprintln!("load failed for {video_id}: {error}");
+                if self.is_swap(&video_id) {
+                    self.swap = None;
+                    self.notice(Notice::SwapFailed {
+                        video_id,
+                        reason: error,
+                    });
+                    return;
+                }
                 if concerns_current(&video_id, self.current().as_ref()) {
                     self.current_failed(error);
                 } else if is_unavailable(&error) {
@@ -764,6 +833,20 @@ impl Engine {
                     self.publish();
                 }
             }
+            Cmd::Insert { track, next } => {
+                self.known_bad.remove(&track.video_id);
+                if let Some(q) = self.queue.as_mut() {
+                    q.insert(track, next);
+                    self.publish();
+                }
+            }
+            Cmd::Remove(video_id) => {
+                if let Some(q) = self.queue.as_mut() {
+                    q.remove(&video_id);
+                    self.publish();
+                }
+            }
+            Cmd::Swap(track) => self.swap_to(track),
             Cmd::RestoreQueue(restored) => {
                 self.queue = Some(TrackQueue::restore(
                     restored.tracks,
@@ -924,6 +1007,9 @@ impl Engine {
             // Everything decoded or on its way is in the old format.
             self.cache.clear();
             self.cancel_loads_except("");
+            if let Some(track) = self.swap.clone() {
+                self.load(&track);
+            }
         }
         match standing {
             Some((at, samples)) if same_layout => self.install(samples, at),
@@ -1041,7 +1127,10 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
             while let Ok((video_id, layout, itx, live)) = job_rx.recv() {
                 let msg = match VideoId::parse(&video_id) {
                     Ok(id) => {
-                        let resolver = YtDlpResolver { use_session: true };
+                        let resolver = YtDlpResolver {
+                            use_session: true,
+                            video: false,
+                        };
                         let cache_dir = rt_config::resolve_cache::resolve_dir();
                         let load = load_track(&resolver, &id, layout, &live, &cache_dir);
                         let Some(loaded) = rt.block_on(live.unless_cancelled(load)) else {
@@ -1088,6 +1177,7 @@ fn engine(rx: Receiver<Cmd>, status: Arc<Mutex<Status>>, boot: Sender<BootInfo>)
         intent_paused: false,
         resume: 0.0,
         failures: 0,
+        swap: None,
         notice_seq: 0,
     };
 

@@ -63,7 +63,8 @@ pub trait StreamResolver {
     ) -> impl std::future::Future<Output = Result<ResolvedStream, ResolveError>> + Send;
 }
 
-/// Resolves itag 140 (audio-only m4a, decodable by symphonia) via yt-dlp.
+/// Resolves itag 140 (audio-only m4a, decodable by symphonia), or the
+/// picture alone as H.264, via yt-dlp.
 /// The binary is found through PATH (or the working directory on Windows).
 ///
 /// `use_session` offers the signed-in session (see rt-api's resolver
@@ -79,13 +80,17 @@ pub trait StreamResolver {
 #[derive(Debug, Clone, Default)]
 pub struct YtDlpResolver {
     pub use_session: bool,
+    /// Resolve the picture, without sound, instead of the audio.
+    pub video: bool,
 }
 
 impl YtDlpResolver {
     /// Cheap availability probe: an empty batch still runs the binary, so
     /// a spawn error means yt-dlp is missing while any output means present.
     pub async fn is_available(&self) -> bool {
-        proc::run_with_stdin_line("", None).await.is_ok()
+        proc::run_with_stdin_line("", proc::AUDIO, None)
+            .await
+            .is_ok()
     }
 }
 
@@ -109,7 +114,9 @@ fn parse_resolved(stdout: &str) -> Result<(url::Url, Vec<(String, String)>), Res
     if let Some(text) = json_text
         && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
     {
-        // Prefer the requested format by itag 140; fall back to `url`.
+        // Prefer the format yt-dlp chose; fall back to `url`.
+        let wanted = json.get("format_id").and_then(|v| v.as_str());
+        let wanted = wanted.unwrap_or(proc::AUDIO);
         let formats = json
             .get("formats")
             .and_then(|f| f.as_array())
@@ -117,7 +124,7 @@ fn parse_resolved(stdout: &str) -> Result<(url::Url, Vec<(String, String)>), Res
             .unwrap_or_default();
         let chosen = formats
             .iter()
-            .find(|f| f.get("format_id").and_then(|v| v.as_str()) == Some("140"))
+            .find(|f| f.get("format_id").and_then(|v| v.as_str()) == Some(wanted))
             .or_else(|| formats.iter().find(|f| f.get("url").is_some()))
             .cloned();
         let (url_str, headers) = match chosen {
@@ -182,7 +189,8 @@ impl StreamResolver for YtDlpResolver {
         // Anonymous first (see the struct's docs): the cookie-capable
         // clients are SABR-walled for some accounts, the anonymous
         // defaults are not.
-        let output = proc::run_with_stdin_line(&id.watch_url(), None)
+        let format = if self.video { proc::VIDEO } else { proc::AUDIO };
+        let output = proc::run_with_stdin_line(&id.watch_url(), format, None)
             .await
             .map_err(run_error)?;
         if !output.status.success() {
@@ -193,7 +201,8 @@ impl StreamResolver for YtDlpResolver {
                 && is_bot_wall(&stderr)
                 && let Some(cookie) = rt_api::oauth::resolver_cookie_file()
             {
-                let authed = proc::run_with_stdin_line(&id.watch_url(), Some(cookie.path()))
+                let cookie = Some(cookie.path());
+                let authed = proc::run_with_stdin_line(&id.watch_url(), format, cookie)
                     .await
                     .map_err(run_error)?;
                 if !authed.status.success() {

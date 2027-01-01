@@ -332,6 +332,17 @@ fn scroller(
     .into()
 }
 
+/// A card that is a song or a video has its menu on the right mouse button.
+fn with_menu_of(
+    card: &Card,
+    content: button::Button<'static, Message>,
+) -> Element<'static, Message> {
+    match &card.track {
+        Some(track) => crate::menu::with_menu(content, track),
+        None => content.into(),
+    }
+}
+
 /// The message a card sends when pressed, if it leads anywhere.
 fn press(generation: u64, shelf: usize, index: usize, card: &Card) -> Option<Message> {
     matches!(card.action, Action::Play | Action::Browse(_))
@@ -430,7 +441,7 @@ fn card_view(
         p.text_dim,
         LINE_HEIGHT,
     ));
-    button(body)
+    let pressed = button(body)
         .on_press_maybe(press(generation, shelf, index, card))
         .padding(4)
         .style(move |_theme, status| button::Style {
@@ -445,8 +456,8 @@ fn card_view(
             },
             text_color: p.text,
             ..button::Style::default()
-        })
-        .into()
+        });
+    with_menu_of(card, pressed)
 }
 
 /// A labelled, coloured tile: a category, a mood, or one of Explore's four.
@@ -560,7 +571,7 @@ fn row_card(
     if card.explicit {
         content = content.push(text("E").size(9).color(p.text_dim));
     }
-    button(content)
+    let pressed = button(content)
         .on_press_maybe(press(generation, shelf, index, card))
         .width(width.map_or(Fill, Length::Fixed))
         .height(height)
@@ -577,8 +588,8 @@ fn row_card(
             },
             text_color: p.text,
             ..button::Style::default()
-        })
-        .into()
+        });
+    with_menu_of(card, pressed)
 }
 
 /// The picture for a URL at the size shown, or a plain block while it is

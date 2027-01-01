@@ -186,7 +186,7 @@ pub fn duration_secs(duration: &str) -> Option<u64> {
 }
 
 /// The first name of an artist line ("A, B" on lists, "A & B" on uploads).
-fn first_artist(artist: &str) -> &str {
+pub(crate) fn first_artist(artist: &str) -> &str {
     artist
         .split([',', '&'])
         .find(|name| !name.trim().is_empty())
@@ -196,7 +196,7 @@ fn first_artist(artist: &str) -> &str {
 
 /// The words of a YouTube title with the video's label taken off, for
 /// asking a lyrics library that files songs by their names.
-fn song_title(title: &str) -> &str {
+pub(crate) fn song_title(title: &str) -> &str {
     let cut = title.find(" (").into_iter().chain(title.find(" [")).min();
     let cut = cut.unwrap_or(title.len());
     title[..cut].trim()

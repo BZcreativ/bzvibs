@@ -12,9 +12,11 @@ pub mod likes;
 pub mod list;
 pub mod lyrics_sync;
 pub mod lyrics_view;
+pub mod menu;
 pub mod shortcuts;
 pub mod state;
 pub mod theme;
+pub mod video;
 pub mod view;
 pub mod visualizer;
 
@@ -294,6 +296,20 @@ pub enum Message {
     RelatedLoaded(String, std::result::Result<Vec<Track>, String>),
     RelatedClicked(usize),
     RelatedRetryPressed,
+    /// A right click on something that stands for a track.
+    MenuOpened(Track),
+    Menu(menu::MenuAction),
+    /// The songs that go with a track, to play after it.
+    MixLoaded(Track, std::result::Result<Vec<Track>, String>),
+    /// Where a track leads, asked for to go to one of them.
+    LinksLoaded(menu::Place, std::result::Result<rt_api::SongLinks, String>),
+    /// A track was added to the playlist with this title, or was not.
+    SavedToPlaylist(String, std::result::Result<(), String>),
+    VideoModeSet(bool),
+    FullscreenToggled,
+    /// What there is to see with the track the video with this number is for.
+    FootageFound(u64, std::result::Result<video::Footage, String>),
+    VideoArrived(u64, rt_player::VideoEvent),
     StylesLoaded(std::result::Result<Page, String>),
     StyleSelected(Style),
     ThemeCycled,
@@ -479,6 +495,13 @@ pub struct BzvibsApp {
     pub styles: Vec<Style>,
     /// What goes with the current track, and which track that is.
     pub related: Option<(String, Related)>,
+    /// The right-click menu, while it is open.
+    pub menu: Option<menu::Menu>,
+    /// Show videos instead of the feed.
+    pub video_mode: bool,
+    pub video: Option<video::Video>,
+    video_generation: u64,
+    pub fullscreen: bool,
     /// The generation of the list the playing queue was started from. While
     /// it matches the list's, an edit to the list is the same edit to the
     /// queue.
@@ -548,6 +571,11 @@ impl Default for BzvibsApp {
             volume: 1.0,
             seek_to: None,
             related: None,
+            menu: None,
+            video_mode: std::env::var_os("RT_VIDEO").is_some(),
+            video: None,
+            video_generation: 0,
+            fullscreen: false,
             styles: Vec::new(),
             theme_index: std::env::var("RT_THEME")
                 .ok()
@@ -916,6 +944,18 @@ impl BzvibsApp {
         self.list.set_liked(track, liked);
         self.sync_queue();
         self.store_liked_ids();
+    }
+
+    fn toggle_like(&mut self, track: Track) {
+        if self.authed.is_none() {
+            self.toast("Sign in with Google to like tracks.");
+            return;
+        }
+        let shown = self.liked_shown(&track.video_id);
+        // Optimistic: the heart flips now; YouTube hears about it once the
+        // taps settle (see Tick).
+        self.apply_like(&track, !shown);
+        self.like_sync.tap(&track, !shown, Instant::now());
     }
 
     fn store_liked_ids(&mut self) {
@@ -1363,20 +1403,9 @@ impl BzvibsApp {
                     Some(i) => self.list.tracks.get(i).cloned(),
                     None => self.status.current.clone(),
                 };
-                let Some(track) = track else {
-                    return Task::none();
-                };
-                if self.authed.is_none() {
-                    self.toast("Sign in with Google to like tracks.");
-                    return Task::none();
+                if let Some(track) = track {
+                    self.toggle_like(track);
                 }
-                let shown = self
-                    .like_sync
-                    .shown_liked(&track.video_id, self.liked_ids.contains(&track.video_id));
-                // Optimistic: the heart flips now; YouTube hears about it
-                // once the taps settle (see Tick).
-                self.apply_like(&track, !shown);
-                self.like_sync.tap(&track, !shown, Instant::now());
             }
             Message::LikeSaved(video_id, tap, result) => {
                 // An answer for a tap a newer tap has superseded changes
@@ -1855,7 +1884,14 @@ impl BzvibsApp {
                 self.ui_error = Some(format!("create playlist: {e}"));
             }
             Message::KeyPressed(key, modifiers) => {
+                use iced::keyboard::{Key, key::Named};
                 use shortcuts::Shortcut;
+                if key == Key::Named(Named::Escape) {
+                    if self.menu.take().is_some() {
+                        return Task::none();
+                    }
+                    return self.set_fullscreen(false);
+                }
                 let Some(action) = shortcuts::resolve(&key, modifiers) else {
                     return Task::none();
                 };
@@ -1979,8 +2015,13 @@ impl BzvibsApp {
                             self.unavailable.insert(video_id);
                             self.toast(format!("Skipped “{title}” — it would not play."));
                         }
+                        Notice::SwapFailed { video_id, reason } => {
+                            eprintln!("[video] {video_id} has no sound: {reason}");
+                            self.swap_failed(&video_id);
+                        }
                     }
                 }
+                tasks.push(self.follow_video());
                 // Once the restored track is in (or gave way to another),
                 // there is no pending position left to stand at.
                 if self.pending_resume.as_ref().is_some_and(|(id, _)| {
@@ -2231,6 +2272,19 @@ impl BzvibsApp {
                 }
             }
             Message::RelatedRetryPressed => self.related = None,
+            Message::MenuOpened(track) => self.open_menu(track),
+            Message::Menu(action) => return self.menu_action(action),
+            Message::MixLoaded(track, mix) => self.mix_loaded(track, mix),
+            Message::LinksLoaded(place, links) => return self.go_to(place, links),
+            Message::SavedToPlaylist(title, Ok(())) => self.toast(format!("Saved to “{title}”")),
+            Message::SavedToPlaylist(title, Err(e)) => {
+                eprintln!("[playlist] save failed: {e}");
+                self.toast(format!("Couldn't save to “{title}”."));
+            }
+            Message::VideoModeSet(on) => return self.set_video_mode(on),
+            Message::FullscreenToggled => return self.set_fullscreen(!self.fullscreen),
+            Message::FootageFound(number, footage) => return self.footage_found(number, footage),
+            Message::VideoArrived(number, event) => self.video_arrived(number, event),
             Message::StylesLoaded(Ok(page)) => self.styles = styles_in(page),
             Message::StylesLoaded(Err(e)) => eprintln!("[styles] {e}"),
             Message::StyleSelected(style) => return self.open_style(&style),
@@ -2375,8 +2429,19 @@ impl BzvibsApp {
         // The window only closes once the session is saved (the app opts
         // out of closing on request in `run`).
         let closes = iced::window::close_requests().map(Message::CloseRequested);
-        iced::Subscription::batch([tick, keys, closes])
+        let cursor = iced::event::listen_with(menu::note_cursor);
+        iced::Subscription::batch([tick, keys, closes, cursor])
     }
+}
+
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo.png");
+
+/// The logo as a picture, read once: a new handle each frame would be a new
+/// upload each frame.
+fn logo() -> iced::widget::image::Handle {
+    static LOGO: std::sync::LazyLock<iced::widget::image::Handle> =
+        std::sync::LazyLock::new(|| iced::widget::image::Handle::from_bytes(LOGO_PNG));
+    LOGO.clone()
 }
 
 /// Open the bzvibs window. Blocks until the window closes.
@@ -2395,6 +2460,7 @@ pub fn run() -> Result {
             // surface the OS hands out on this multi-DPI display set.
             maximized: true,
             resizable: true,
+            icon: iced::window::icon::from_file_data(LOGO_PNG, None).ok(),
             // A close request is caught first, so the session is saved with
             // the track's final position; see Message::CloseRequested.
             exit_on_close_request: false,

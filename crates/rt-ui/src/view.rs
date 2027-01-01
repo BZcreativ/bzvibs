@@ -36,7 +36,7 @@ fn on_accent(p: &Palette) -> Color {
 
 /// The load stage as words, in the playback bar and the stage caption
 /// alike: "resolving", "fetching 42%", "fetching", "decoding".
-fn load_stage_text(progress: LoadProgress) -> String {
+pub(crate) fn load_stage_text(progress: LoadProgress) -> String {
     match progress.stage {
         LoadStage::Resolving => "resolving".to_string(),
         LoadStage::Fetching => match progress.frac {
@@ -177,13 +177,10 @@ pub(crate) fn icon_button(
 fn sidebar(app: &BzvibsApp) -> Element<'static, Message> {
     let p = theme::at(app.theme_index);
     let brand = row![
-        text("▮▮▮")
-            .size(14)
-            .color(p.accent)
-            .font(iced::Font::MONOSPACE),
+        iced::widget::image(crate::logo()).width(30).height(30),
         text("bzvibs").size(20).color(p.text),
     ]
-    .spacing(8)
+    .spacing(10)
     .align_y(Alignment::Center);
 
     let nav = ["Home", "Explore", "Library", "Equalizer", "Settings"];
@@ -444,25 +441,18 @@ fn pick_menu_style(p: &Palette) -> iced::overlay::menu::Style {
 
 // ---------- center stage ----------
 
-fn mode_pills(app: &BzvibsApp) -> Element<'static, Message> {
+pub(crate) fn mode_pills(app: &BzvibsApp) -> Element<'static, Message> {
     let p = theme::at(app.theme_index);
-    let song = button(text("Song").size(12))
-        .padding([5, 16])
-        .style(move |_t, _s| button_style(p, ButtonKind::Selected, button::Status::Active));
-    let video = button(text("Video").size(12))
-        .padding([5, 16])
-        .style(move |_t, status| button_style(p, ButtonKind::Secondary, status));
-    // Honest disabled affordance: no press handler, caption explains why.
-    row![
-        song,
-        video,
-        text("video mode is a later milestone")
-            .size(10)
-            .color(p.text_dim),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center)
-    .into()
+    let pill = |label: &'static str, on: bool| {
+        let kind = chosen(app.video_mode == on, ButtonKind::Secondary);
+        button(text(label).size(12))
+            .on_press(Message::VideoModeSet(on))
+            .padding([5, 16])
+            .style(move |_t, status| button_style(p, kind, status))
+    };
+    row![pill("Song", false), pill("Video", true)]
+        .spacing(6)
+        .into()
 }
 
 /// The spectrum ring in a card. `side` is the ring's size in logical
@@ -1053,20 +1043,24 @@ fn new_playlist_dialog(app: &BzvibsApp) -> Element<'static, Message> {
 /// Home: what is playing, in a band at the top, and the feed under it —
 /// shelves that scroll sideways, more of them as the end comes near.
 fn home_stage(app: &BzvibsApp) -> Element<'static, Message> {
+    if app.video_mode {
+        return crate::video::video_stage(app);
+    }
     let p = theme::at(app.theme_index);
     let mut now_playing = column![mode_pills(app)]
         .spacing(10)
         .padding([8, 20])
         .align_x(Alignment::Center);
     if let Some(track) = &app.status.current {
-        now_playing = now_playing.push(
+        now_playing = now_playing.push(crate::menu::with_menu(
             column![
                 text(track.title.clone()).size(15).color(p.text),
                 text(track.artist.clone()).size(12).color(p.text_dim),
             ]
             .spacing(2)
             .align_x(Alignment::Center),
-        );
+            track,
+        ));
     }
     if let Some(err) = &app.status.error {
         now_playing = now_playing.push(text(format!("error: {err}")).size(11).color(p.accent));
@@ -1316,12 +1310,7 @@ fn chips_with(p: &'static Palette, selected: usize) -> Element<'static, Message>
 fn list_row(app: &BzvibsApp, i: usize) -> Element<'static, Message> {
     let p = theme::at(app.theme_index);
     let t = &app.list.tracks[i];
-    let playing = app.queue_is_this_list()
-        && app
-            .status
-            .current
-            .as_ref()
-            .is_some_and(|c| c.video_id == t.video_id);
+    let playing = app.queue_is_this_list() && app.is_playing(&t.video_id);
     let liked = app.liked_shown(&t.video_id);
     let unavailable = app.unavailable.contains(&t.video_id);
     // Numbered by place in the queue, so a filtered list still counts 1, 2, 3.
@@ -1366,7 +1355,7 @@ fn track_row(
     .spacing(10)
     .align_y(Alignment::Center);
 
-    button(row_content)
+    let row = button(row_content)
         .on_press_maybe((!unavailable).then_some(msg))
         .width(Fill)
         .padding([8, 10])
@@ -1387,8 +1376,8 @@ fn track_row(
             },
             text_color: p.text,
             ..button::Style::default()
-        })
-        .into()
+        });
+    crate::menu::with_menu(row, t)
 }
 
 /// A small heart that shows (and flips) a track's like state.
@@ -1800,6 +1789,11 @@ pub fn view(app: &BzvibsApp) -> Element<'static, Message> {
         None => row![].height(0).into(),
     };
 
+    let body: Element<'static, Message> = if app.fullscreen {
+        crate::video::video_stage(app)
+    } else {
+        body.into()
+    };
     let page = column![banner, body, playback_bar(app)]
         .width(Fill)
         .height(Fill);
@@ -1842,6 +1836,7 @@ pub fn view(app: &BzvibsApp) -> Element<'static, Message> {
             .height(Fill)
             .push(page)
             .push(dialog(app))
+            .push(crate::menu::layer(app))
             .push(toasts),
     )
     .width(Fill)
