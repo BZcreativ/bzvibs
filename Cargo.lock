@@ -570,7 +570,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "bzvibs"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rt-api",
  "rt-audio",
@@ -4132,7 +4132,7 @@ checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
 name = "rt-api"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "keyring",
  "reqwest 0.12.28",
@@ -4149,7 +4149,7 @@ dependencies = [
 
 [[package]]
 name = "rt-audio"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "arc-swap",
  "biquad",
@@ -4162,7 +4162,7 @@ dependencies = [
 
 [[package]]
 name = "rt-config"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rt-api",
  "rt-audio",
@@ -4173,7 +4173,7 @@ dependencies = [
 
 [[package]]
 name = "rt-player"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rt-api",
  "rt-audio",
@@ -4188,7 +4188,7 @@ dependencies = [
 
 [[package]]
 name = "rt-stream"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "reqwest 0.12.28",
  "rt-api",
@@ -4200,7 +4200,7 @@ dependencies = [
 
 [[package]]
 name = "rt-ui"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "iced",
  "image",
