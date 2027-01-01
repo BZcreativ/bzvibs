@@ -75,6 +75,8 @@ start.
   with a "Sync" pill to return; click a line to jump to it. `−0.5s` /
   `+0.5s` move the timing for a track whose words come a little early or
   late. Without timing, the words are plain text.
+- **Now playing in the top bar** — the song's name, gliding when it is too
+  long for its place; the window's title has it too.
 - **Themes** — ember, nebula, and volt, cycled from the top bar.
 - **Keyboard-first** — full shortcut set, `?` shows the in-app help.
 

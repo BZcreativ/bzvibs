@@ -502,6 +502,9 @@ pub struct BzvibsApp {
     pub video: Option<video::Video>,
     video_generation: u64,
     pub fullscreen: bool,
+    /// How many ticks the title in the top bar has been on show, and whose
+    /// it is. It stands still while the song does.
+    title_ticks: (String, u32),
     /// The generation of the list the playing queue was started from. While
     /// it matches the list's, an edit to the list is the same edit to the
     /// queue.
@@ -576,6 +579,7 @@ impl Default for BzvibsApp {
             video: None,
             video_generation: 0,
             fullscreen: false,
+            title_ticks: Default::default(),
             styles: Vec::new(),
             theme_index: std::env::var("RT_THEME")
                 .ok()
@@ -944,6 +948,30 @@ impl BzvibsApp {
         self.list.set_liked(track, liked);
         self.sync_queue();
         self.store_liked_ids();
+    }
+
+    fn window_title(&self) -> String {
+        match &self.status.current {
+            Some(track) => format!("{} · bzvibs", song_line(track)),
+            None => "bzvibs".into(),
+        }
+    }
+
+    fn glide_title(&mut self) -> Task<Message> {
+        let Some(track) = &self.status.current else {
+            return Task::none();
+        };
+        let (shown, ticks) = &mut self.title_ticks;
+        if *shown != track.video_id {
+            (*shown, *ticks) = (track.video_id.clone(), 0);
+        } else if self.status.transport == rt_player::TransportState::Playing {
+            *ticks = ticks.wrapping_add(1);
+        } else {
+            return Task::none();
+        }
+        let x = glide(*ticks, song_line(track).chars().count() as u32);
+        let at = iced::widget::scrollable::RelativeOffset { x, y: 0.0 };
+        iced::widget::operation::snap_to(TITLE_ID, at)
     }
 
     fn toggle_like(&mut self, track: Track) {
@@ -2022,6 +2050,7 @@ impl BzvibsApp {
                     }
                 }
                 tasks.push(self.follow_video());
+                tasks.push(self.glide_title());
                 // Once the restored track is in (or gave way to another),
                 // there is no pending position left to stand at.
                 if self.pending_resume.as_ref().is_some_and(|(id, _)| {
@@ -2444,12 +2473,48 @@ fn logo() -> iced::widget::image::Handle {
     LOGO.clone()
 }
 
+/// The title in the top bar.
+pub(crate) const TITLE_ID: &str = "now-playing-title";
+
+/// A track in one line.
+pub(crate) fn song_line(track: &Track) -> String {
+    if track.artist.is_empty() {
+        track.title.clone()
+    } else {
+        format!("{} – {}", track.title, track.artist)
+    }
+}
+
+/// How far along a long title is, from 0 at its start to 1 at its end: it
+/// rests at either end, and takes its time by its length in between.
+fn glide(ticks: u32, letters: u32) -> f32 {
+    const REST: u32 = 60;
+    let way = letters.max(1) * 3;
+    let at = ticks % (2 * (REST + way));
+    let there = at.saturating_sub(REST).min(way);
+    let back = at.saturating_sub(2 * REST + way);
+    (there - back) as f32 / way as f32
+}
+
+#[cfg(test)]
+mod glide_tests {
+    #[test]
+    fn a_title_rests_at_both_ends_and_glides_between() {
+        let at = |ticks| super::glide(ticks, 20);
+        assert_eq!((at(0), at(60)), (0.0, 0.0));
+        assert_eq!(at(90), 0.5);
+        assert_eq!((at(120), at(180)), (1.0, 1.0));
+        assert_eq!(at(210), 0.5);
+        assert_eq!(at(240), 0.0);
+    }
+}
+
 /// Open the bzvibs window. Blocks until the window closes.
 pub fn run() -> Result {
     let prefs = rt_config::ui_prefs::load();
     let font = fonts::resolved_font(prefs.font);
     iced::application(BzvibsApp::boot, BzvibsApp::update, BzvibsApp::view)
-        .title("bzvibs")
+        .title(BzvibsApp::window_title)
         // Inter is bundled; register it so Font::with_name("Inter") resolves.
         .font(fonts::INTER_TTF)
         // The stored font choice applies to every text in the app.
