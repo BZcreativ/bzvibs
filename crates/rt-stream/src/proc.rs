@@ -14,7 +14,16 @@ use std::time::Duration;
 // http_headers, which googlevideo URLs bound to a non-browser client (for
 // example c=VISIONOS) require on replay. A bare URL with the wrong UA
 // answers 403.
-const FIXED_ARGV: [&str; 6] = ["-f", "140", "--no-warnings", "-J", "--batch-file", "-"];
+const FIXED_ARGV: [&str; 4] = ["--no-warnings", "-J", "--batch-file", "-"];
+
+/// Which of a video's streams to ask for: a yt-dlp format, always one of
+/// these literals.
+pub const AUDIO: &str = "140";
+/// H.264, which Windows decodes itself, at a size that is a quick download.
+pub const VIDEO: &str = "bestvideo[vcodec^=avc1][height<=480][protocol=https]";
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Past this a resolve is stuck, not slow (measured p50: 6.7 s).
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -33,9 +42,16 @@ async fn within<T>(
 /// resolve (a bot-check answer without cookies is a wall).
 pub async fn run_with_stdin_line(
     url_line: &str,
+    format: &'static str,
     cookie_path: Option<&std::path::Path>,
 ) -> std::io::Result<std::process::Output> {
-    let mut child = tokio::process::Command::new("yt-dlp")
+    let mut command = tokio::process::Command::new("yt-dlp");
+    // yt-dlp is a console program: without this, Windows opens a console
+    // window for it on every resolve.
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut child = command
+        .args(["-f", format])
         .args(FIXED_ARGV)
         .args(
             cookie_path

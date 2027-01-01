@@ -22,6 +22,15 @@ pub enum Icon {
     Muted,
     Back,
     Forward,
+    Mix,
+    PlayNext,
+    AddToQueue,
+    Save,
+    Remove,
+    Album,
+    Artist,
+    Share,
+    Expand,
 }
 
 /// An icon `side` pixels square.
@@ -162,6 +171,54 @@ fn trace(icon: Icon, b: &mut Builder) {
                 lines(b, &[(15.5, 9.5), (20.5, 14.5)]);
                 lines(b, &[(20.5, 9.5), (15.5, 14.5)]);
             }
+        }
+        Icon::Mix => {
+            b.circle(at(12.0, 12.0), 2.0);
+            for side in [-1.0, 1.0] {
+                for (x, reach, y) in [(4.5, 7.5, 4.5), (7.5, 12.5, 7.5)] {
+                    b.move_to(at(12.0 + side * x, 12.0 - y));
+                    let middle = at(12.0 + side * reach, 12.0);
+                    b.quadratic_curve_to(middle, at(12.0 + side * x, 12.0 + y));
+                }
+            }
+        }
+        Icon::PlayNext | Icon::AddToQueue | Icon::Remove => {
+            lines(b, &[(4.0, 6.5), (20.0, 6.5)]);
+            lines(b, &[(4.0, 12.0), (12.0, 12.0)]);
+            lines(b, &[(4.0, 17.5), (12.0, 17.5)]);
+            if icon == Icon::PlayNext {
+                lines(b, &[(15.5, 11.5), (21.0, 15.0), (15.5, 18.5)]);
+                b.close();
+            } else {
+                lines(b, &[(15.0, 15.0), (21.0, 15.0)]);
+            }
+            if icon == Icon::AddToQueue {
+                lines(b, &[(18.0, 12.0), (18.0, 18.0)]);
+            }
+        }
+        Icon::Save => {
+            lines(b, &[(12.0, 5.0), (12.0, 19.0)]);
+            lines(b, &[(5.0, 12.0), (19.0, 12.0)]);
+        }
+        Icon::Album => {
+            b.circle(at(12.0, 12.0), 8.5);
+            b.circle(at(12.0, 12.0), 2.2);
+        }
+        Icon::Artist => {
+            b.circle(at(12.0, 8.0), 3.8);
+            b.move_to(at(4.5, 20.0));
+            b.bezier_curve_to(at(5.0, 13.5), at(19.0, 13.5), at(19.5, 20.0));
+        }
+        Icon::Share => {
+            lines(b, &[(14.0, 4.5), (20.5, 10.5), (14.0, 16.5)]);
+            b.move_to(at(20.5, 10.5));
+            b.bezier_curve_to(at(10.0, 10.5), at(5.0, 13.5), at(3.5, 19.5));
+        }
+        Icon::Expand => {
+            lines(b, &[(4.5, 9.5), (4.5, 4.5), (9.5, 4.5)]);
+            lines(b, &[(14.5, 4.5), (19.5, 4.5), (19.5, 9.5)]);
+            lines(b, &[(19.5, 14.5), (19.5, 19.5), (14.5, 19.5)]);
+            lines(b, &[(9.5, 19.5), (4.5, 19.5), (4.5, 14.5)]);
         }
         Icon::Back => lines(b, &[(14.5, 6.0), (8.5, 12.0), (14.5, 18.0)]),
         Icon::Forward => lines(b, &[(9.5, 6.0), (15.5, 12.0), (9.5, 18.0)]),

@@ -238,6 +238,47 @@ impl TrackQueue {
         self.order = order;
     }
 
+    /// Put a track right after the current one, or last. One already waiting
+    /// its turn moves there instead of playing twice; the current track stays
+    /// where it is.
+    pub fn insert(&mut self, track: Track, next: bool) {
+        if self.current().is_some_and(|c| c.video_id == track.video_id) {
+            return;
+        }
+        self.remove(&track.video_id);
+        let (index, turn) = match self.order.get(self.cursor) {
+            Some(current) if next => (current + 1, self.cursor + 1),
+            _ => (self.tracks.len(), self.order.len()),
+        };
+        for i in &mut self.order {
+            *i += usize::from(*i >= index);
+        }
+        self.tracks.insert(index, track);
+        self.order.insert(turn, index);
+    }
+
+    /// Take a track out of the queue, unless it is the current one.
+    pub fn remove(&mut self, video_id: &str) {
+        let Some(turn) = (0..self.order.len()).find(|&turn| {
+            turn != self.cursor && self.tracks[self.order[turn]].video_id == video_id
+        }) else {
+            return;
+        };
+        let index = self.order.remove(turn);
+        self.tracks.remove(index);
+        for i in &mut self.order {
+            *i -= usize::from(*i > index);
+        }
+        self.cursor -= usize::from(turn < self.cursor);
+    }
+
+    /// Put another recording of the current track in its place.
+    pub fn replace_current(&mut self, track: Track) {
+        if let Some(&index) = self.order.get(self.cursor) {
+            self.tracks[index] = track;
+        }
+    }
+
     /// Jump to an absolute position in the current play order (a click on
     /// row `i` of the visible list).
     pub fn jump(&mut self, list_index: usize) -> Option<&Track> {
@@ -327,6 +368,51 @@ mod tests {
 
     fn queue(n: usize) -> TrackQueue {
         TrackQueue::new((0..n).map(|i| track(&format!("v{i}"))).collect(), 0)
+    }
+
+    fn played(q: &TrackQueue) -> Vec<&str> {
+        let turns = q.order().iter();
+        turns.map(|&i| q.tracks()[i].video_id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_track_joins_next_or_last_and_never_twice() {
+        let mut q = queue(3);
+        q.advance();
+        q.insert(track("new"), true);
+        assert_eq!(played(&q), ["v0", "v1", "new", "v2"]);
+        q.insert(track("end"), false);
+        assert_eq!(played(&q), ["v0", "v1", "new", "v2", "end"]);
+        // Already waiting, or already played: it moves.
+        q.insert(track("end"), true);
+        q.insert(track("v0"), true);
+        assert_eq!(played(&q), ["v1", "v0", "end", "new", "v2"]);
+        // The current track stays put.
+        q.insert(track("v1"), false);
+        q.remove("v1");
+        assert_eq!(q.current().unwrap().video_id, "v1");
+        assert_eq!(q.len(), 5);
+        // An unshuffled queue still plays in list order.
+        assert!(q.order().is_sorted());
+    }
+
+    #[test]
+    fn a_shuffled_queue_takes_edits_without_losing_a_turn() {
+        let mut q = queue(6);
+        q.set_shuffle(true, 7);
+        q.advance();
+        q.insert(track("new"), true);
+        assert_eq!(q.up_next().unwrap().video_id, "new");
+        let current = q.current().unwrap().video_id.clone();
+        let other = q.upcoming().last().unwrap().video_id.clone();
+        q.remove(&other);
+        assert_eq!(q.current().unwrap().video_id, current);
+        let mut turns = q.order().to_vec();
+        turns.sort_unstable();
+        assert_eq!(turns, (0..q.len()).collect::<Vec<_>>());
+        q.replace_current(track("video"));
+        assert_eq!(q.current().unwrap().video_id, "video");
+        assert_eq!(q.up_next().unwrap().video_id, "new");
     }
 
     fn ids(q: &TrackQueue) -> Vec<String> {

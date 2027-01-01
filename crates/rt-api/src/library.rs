@@ -215,6 +215,20 @@ impl AuthedClient {
         .map_err(|e| e.to_string())
     }
 
+    /// Add a video to one of the account's playlists.
+    pub async fn add_to_playlist(&self, playlist_id: &str, video_id: &str) -> Result<(), String> {
+        // The library names a list by its page; an edit wants the list's own id.
+        let list = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        let list = PlaylistID::from_raw(list.to_string());
+        let videos = [VideoID::from_raw(video_id.to_string())];
+        match self {
+            AuthedClient::Browser(c) => c.add_video_items_to_playlist(list, videos).await,
+            AuthedClient::OAuth(c) => c.add_video_items_to_playlist(list, videos).await,
+        }
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
     /// The raw JSON of a `browse` call: any page, with an optional view
     /// (`params`: a mood) and continuation. Diagnostics only (`bzvibs
     /// probe`); product code reads pages through typed methods.

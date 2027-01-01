@@ -125,6 +125,15 @@ impl TrackList {
         self.loading = false;
     }
 
+    /// Put a track after the one with the id `after`, or last, and nowhere
+    /// else.
+    pub fn insert(&mut self, track: Track, after: Option<&str>) {
+        self.tracks.retain(|t| t.video_id != track.video_id);
+        let place = after.and_then(|id| self.tracks.iter().position(|t| t.video_id == id));
+        let place = place.map_or(self.tracks.len(), |i| i + 1);
+        self.tracks.insert(place, track);
+    }
+
     pub fn is_liked(&self) -> bool {
         matches!(self.kind, Some(ListKind::Liked))
     }
@@ -270,6 +279,20 @@ mod tests {
         list.set_liked(&track("x", TrackKind::Song), true);
         list.page_loaded(first.generation, page(&["x", "b"], None));
         assert_eq!(ids(&list), vec!["x", "a", "b"]);
+    }
+
+    #[test]
+    fn a_track_put_in_the_list_is_there_once() {
+        let mut list = TrackList::default();
+        list.set(
+            ["a", "b", "c"]
+                .map(|id| track(id, TrackKind::Song))
+                .to_vec(),
+        );
+        list.insert(track("new", TrackKind::Song), Some("a"));
+        list.insert(track("a", TrackKind::Song), None);
+        list.insert(track("c", TrackKind::Song), Some("new"));
+        assert_eq!(ids(&list), ["new", "c", "b", "a"]);
     }
 
     #[test]

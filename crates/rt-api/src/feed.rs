@@ -211,7 +211,7 @@ pub struct Page {
 
 // ---------- reading a page ----------
 
-fn at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
+pub(crate) fn at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
     path.iter().try_fold(value, |node, key| node.get(*key))
 }
 
@@ -219,7 +219,7 @@ fn text_at(value: &Value, path: &[&str]) -> Option<String> {
     at(value, path).map(runs_text)
 }
 
-fn string_at(value: &Value, path: &[&str]) -> Option<String> {
+pub(crate) fn string_at(value: &Value, path: &[&str]) -> Option<String> {
     at(value, path).and_then(Value::as_str).map(str::to_string)
 }
 
@@ -241,12 +241,12 @@ fn runs(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn runs_text(value: &Value) -> String {
+pub(crate) fn runs_text(value: &Value) -> String {
     runs(value).join("")
 }
 
 /// Walk the tree and return the first value under `key`.
-fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+pub(crate) fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     match value {
         Value::Object(map) => {
             if let Some(found) = map.get(key) {
@@ -315,7 +315,7 @@ const WIDE_ART: u32 = 320;
 const ROW_ART: u32 = 100;
 
 /// A browse endpoint as a link. `title` names the page it leads to.
-fn target_of(endpoint: &Value, title: &str) -> Option<Target> {
+pub(crate) fn target_of(endpoint: &Value, title: &str) -> Option<Target> {
     let browse = endpoint.get("browseEndpoint")?;
     Some(Target {
         title: title.to_string(),

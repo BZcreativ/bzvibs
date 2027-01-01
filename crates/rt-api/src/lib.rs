@@ -7,6 +7,7 @@ pub mod feed;
 pub mod guard;
 pub mod http;
 pub mod library;
+pub mod links;
 pub mod lyrics;
 pub mod model;
 pub mod oauth;
@@ -17,6 +18,7 @@ pub use feed::{
 };
 pub use guard::{GuardError, guard, guard_shape, guard_with};
 pub use http::HttpError;
+pub use links::SongLinks;
 pub use lyrics::{LyricLine, Lyrics};
 pub use model::{Track, TrackKind, TrackPage};
 pub use oauth::{

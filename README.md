@@ -1,14 +1,26 @@
+<p align="center">
+  <img src="assets/logo.png" width="128" alt="bzvibs logo">
+</p>
+
 # bzvibs
 
 A lightweight desktop YouTube Music client for Windows, written in Rust.
-Search, queue, and play music from YouTube Music with a built-in 8-band DSP
-equalizer, an FFT visualizer, synced lyrics, and three hand-tuned themes —
-no browser, no Electron.
+Search, queue, and play music and music videos from YouTube Music with a
+built-in 8-band DSP equalizer, an FFT visualizer, synced lyrics, and three
+hand-tuned themes — no browser, no Electron.
 
 The GUI is [iced](https://iced.rs) (Elm/MVU), audio is decoded by
-`symphonia`, streams are resolved by a `yt-dlp` subprocess (audio-only,
-AAC m4a / itag 140), and the 8-band EQ is a biquad chain measured against
+`symphonia`, streams are resolved by a `yt-dlp` subprocess (AAC m4a /
+itag 140; H.264 for video), and the 8-band EQ is a biquad chain measured against
 sine tests (+6.00 dB measured for a +6 dB 1 kHz peaking filter).
+
+## Download
+
+Get `bzvibs-<version>-win64.zip` from the
+[latest release](https://github.com/BZcreativ/bzvibs/releases/latest), unpack
+it anywhere, and run `bzvibs.exe`. Keep `yt-dlp.exe` next to it. Nothing is
+installed. The program is not signed, so Windows may ask before the first
+start.
 
 ## Features
 
@@ -29,6 +41,17 @@ sine tests (+6.00 dB measured for a +6 dB 1 kHz peaking filter).
 - **Explore** — New releases, Charts, Moods and genres and Podcasts, the
   week's new albums and singles, and the top songs with rank and trend; a
   click on a ranked song plays the chart from there.
+- **Browse by style** — genres and moods in a list next to the search box;
+  typing a style's name ("jazz", "hip-hop") in the search opens it too.
+- **Video mode** — `Video` on Home plays the music video of the song, at up
+  to 480p, in time with its sound; the song plays on while the video loads.
+  Double-click the picture for full screen, `Esc` to leave. Windows decodes
+  the picture; nothing extra is installed.
+- **Right-click menu** — on any song: start a mix, play next, add to or
+  remove from the queue, like, save to a playlist, go to the album or the
+  artist, copy the link.
+- **Related** — the tab next to the lyrics lists songs that go with the one
+  playing; click one to play it.
 - **Your library** — all your playlists in the sidebar (scrollable) and a
   Library stage for saved playlists.
 - **Liked music** — pinned in the sidebar. It loads a page at a time (100
@@ -52,6 +75,8 @@ sine tests (+6.00 dB measured for a +6 dB 1 kHz peaking filter).
   with a "Sync" pill to return; click a line to jump to it. `−0.5s` /
   `+0.5s` move the timing for a track whose words come a little early or
   late. Without timing, the words are plain text.
+- **Now playing in the top bar** — the song's name, gliding when it is too
+  long for its place; the window's title has it too.
 - **Themes** — ember, nebula, and volt, cycled from the top bar.
 - **Keyboard-first** — full shortcut set, `?` shows the in-app help.
 
@@ -67,9 +92,10 @@ sine tests (+6.00 dB measured for a +6 dB 1 kHz peaking filter).
 | Equalizer | `Ctrl + E` |
 | Mute | `Ctrl + M` |
 | Like current track | `L` |
+| Close the menu, leave full screen | `Esc` |
 | Show shortcuts | `?` |
 
-## Getting started
+## Building from source
 
 Prerequisites: Rust (stable, MSVC toolchain) and
 [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) on `PATH` or next to the exe.
@@ -90,8 +116,8 @@ Then run `target\release\bzvibs.exe` from a folder that contains
 | `crates/rt-ui` | iced UI: sidebar, stages, Home and Explore feeds, EQ fader canvas, visualizer, lyric pane, shortcuts |
 | `crates/rt-api` | InnerTube client for YouTube Music: `ytmapi-rs` wrapper, browser/OAuth sign-in, keychain persistence, the Home and Explore pages, timed lyrics, paged liked and playlist lists, like sync |
 | `crates/rt-audio` | decode, the 8-band DSP engine, output stage, visualizer tap |
-| `crates/rt-player` | player controller gluing search results to the audio pipeline; owns the queue, session restore, and skipping tracks that will not load |
-| `crates/rt-stream` | stream resolution and guarded fetching for itag-140 audio |
+| `crates/rt-player` | player controller gluing search results to the audio pipeline; owns the queue, session restore, and skipping tracks that will not load; decodes the video and keeps it in time with the sound |
+| `crates/rt-stream` | stream resolution and guarded fetching for itag-140 audio and H.264 video |
 | `crates/rt-config` | EQ presets, appearance preferences, the playback session, the liked-state cache and the lyrics cache, persisted under the config dir |
 
 Every PR's design and measured verification is documented in
@@ -110,7 +136,13 @@ host suffix — a look-alike domain is refused.
 ## Known limits
 
 - Windows x64 only for now (credential-manager session, DPI bootstrap).
-- Video mode is not included; audio-only (AAC m4a, itag 140).
+- Video mode needs Windows, and a video YouTube offers as H.264. A song's
+  video has its own recording, so its length can differ from the song's.
+  When YouTube links no video to a song, one is searched for, and the match
+  can be wrong.
+- YouTube refuses some downloads partway. The app asks for a new address by
+  itself, which adds some seconds each time.
+- Playlist and album cards have no right-click menu yet.
 - The first track after launch pays the full resolve cost (several network
   round-trips); queue-advanced tracks are prefetched.
 - `Songs` goes by YouTube's own classification: music uploaded as a plain
